@@ -1,0 +1,296 @@
+"""Nested-OTMoE align step (Stage 2, micro level) + the Stage 0/1 discovery it depends on.
+
+N-way role rotation: the align pool is every (tuple, target language t) pair of the N-way corpus, so each
+language of a tuple takes the target role in turn and the other languages of the same tuple are candidate
+anchors. Per item, only the significant anchors S(t) present in the tuple are used (renormalized w_x(t)).
+
+For a target sentence u^t and anchor sentence u^x, at every layer l in M:
+    q_k = g^l(h_{u^t,k}),  q'_k' = g^l(h_{u^x,k'})        (router softmax, E-dim)
+    kappa^l(k, k') = q_k^T C^l q'_k'
+    gamma* = argmin_gamma <kappa^l, gamma> - eps H(gamma) + rho KL(gamma || gamma0)   (uniform token marginals)
+    L^l_OT(t, x) = <kappa^l, gamma*>
+gamma* is computed without gradient (envelope theorem: d/dkappa of the OT value is gamma*); anchors are the
+teacher (no gradient through q', `--detach_anchor`). Per item:
+    L_OT(t) = trust(t) * sum_{l in M} sum_{x in S(t)} w_x(t) L^l_OT(t, x)
+and the align-step loss is  lambda_lm * L_LM(target side) + lambda_lb * L_LB + lambda_ot * mean_items L_OT(t).
+w(t), A(t), S(t) are constants (stop-gradient), recomputed every `--refresh_every` optimizer steps.
+"""
+
+import argparse
+import contextlib
+import os
+from dataclasses import asdict
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from otmoe.data.parallel import canonical_lang, load_nway_records, load_probe_texts, source_paths
+from otmoe.data.sampler import BalancedStreamPlan
+from otmoe.methods.nested_otmoe.macro import MacroConfig, Mixture, macro_stage
+from otmoe.methods.nested_otmoe.ot import diagonal_log_prior, entropic_ot, uniform_marginals
+from otmoe.methods.nested_otmoe.probing import ProbeResult, expert_cost, probe_languages
+from otmoe.modeling.moe import RouterTap, compute_load_balancing_loss
+from otmoe.training.objective import AlignObjective, TrainContext, accumulate_with_oom_retry
+from otmoe.utils.common import file_signature, get_logger, parse_layers
+from otmoe.utils.dist import DistInfo, all_gather_objects, cached_build
+
+logger = get_logger(__name__)
+
+DEFAULT_LANGUAGES = [
+    "eng_Latn", "zho_Hans", "fra_Latn", "deu_Latn", "spa_Latn", "rus_Cyrl", "arb_Arab", "hin_Deva", "vie_Latn",
+    "tha_Thai", "tur_Latn", "ell_Grek", "bul_Cyrl", "swh_Latn", "urd_Arab", "ron_Latn", "jpn_Jpan", "kor_Hang",
+    "ind_Latn", "ita_Latn", "por_Latn", "ben_Beng", "yor_Latn", "nld_Latn",
+]
+
+
+def add_discovery_args(parser: argparse.ArgumentParser) -> None:
+    """Stage 0 + 1 (shared by scripts/train.py and scripts/probe.py)."""
+    g = parser.add_argument_group("Nested-OTMoE: Stage 0/1 (probing, dissimilarity, mixture)")
+    g.add_argument("--languages", nargs="+", default=DEFAULT_LANGUAGES, help="language set Lambda (FLORES codes)")
+    g.add_argument("--ot_layers", default=None, help="0-indexed middle band M for OT (default: the LoRA band)")
+    g.add_argument("--align_data_dir", default="data/processed_alignment")
+    g.add_argument("--probe_source", default="flores", help="N-way source of the unlabeled probe sentences")
+    g.add_argument("--probe_samples", type=int, default=200, help="probe sentences per language")
+    g.add_argument("--probe_batch_size", type=int, default=16)
+    g.add_argument("--probe_max_length", type=int, default=256)
+    g.add_argument("--ppl_unit", default="token", choices=["token", "char"],
+                   help="log PPL per token, or per character (less tokenizer-dependent across scripts)")
+    g.add_argument("--expert_repr", default="router", choices=["router", "centroid"],
+                   help="mu_e for C^l: router weight rows, or routing-weighted mean hidden state of expert e")
+    g.add_argument("--alpha", type=float, default=1.0)
+    g.add_argument("--beta", type=float, default=1.0)
+    g.add_argument("--eta_quantile", type=float, default=0.75)
+    g.add_argument("--tau0", type=float, default=1.0)
+    g.add_argument("--delta", type=float, default=0.1)
+    g.add_argument("--max_anchors", type=int, default=4)
+    g.add_argument("--macro_eps", type=float, default=0.05)
+    g.add_argument("--macro_iters", type=int, default=200)
+    g.add_argument("--debias", action="store_true", default=False, help="Sinkhorn divergence instead of W^eps")
+
+
+def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
+    add_discovery_args(parser)
+    g = parser.add_argument_group("Nested-OTMoE: Stage 2 (token-level OT alignment)")
+    g.add_argument("--align_sources", nargs="+", default=["flores", "ntrex", "ted"])
+    g.add_argument("--max_records", nargs="*", default=["ted=20000"], help="per-source caps, e.g. ted=20000")
+    g.add_argument("--target_languages", nargs="*", default=None, help="languages taking the target role (default Lambda)")
+    g.add_argument("--mixture_path", default=None, help="reuse a mixture.json from scripts/probe.py (skip Stage 0/1)")
+    g.add_argument("--refresh_every", type=int, default=0, help="recompute Stage 0/1 every K optimizer steps (0: never)")
+    g.add_argument("--refresh_probe_samples", type=int, default=64)
+    g.add_argument("--align_batch_size", type=int, default=32, help="(tuple, target) items per rank per align step")
+    g.add_argument("--align_micro_batch_size", type=int, default=8,
+                   help="items per forward; halved automatically (with exact accumulation) on OOM")
+    g.add_argument("--align_min_micro_batch_size", type=int, default=1,
+                   help="items that still OOM at this micro-batch size are skipped")
+    g.add_argument("--align_max_length", type=int, default=128)
+    g.add_argument("--target_balance", action=argparse.BooleanOptionalAction, default=True,
+                   help="each target language gets the same share of align items")
+    g.add_argument("--micro_eps", type=float, default=0.1)
+    g.add_argument("--micro_iters", type=int, default=20)
+    g.add_argument("--prior", default="none", choices=["none", "diagonal"], help="KL prior gamma0 (fast_align-style)")
+    g.add_argument("--prior_rho", type=float, default=0.0)
+    g.add_argument("--prior_tension", type=float, default=4.0)
+    g.add_argument("--detach_anchor", action=argparse.BooleanOptionalAction, default=True)
+    g.add_argument("--lambda_ot", type=float, default=0.1, help="per-layer OT value is in [0, 2], summed over M")
+    g.add_argument("--lambda_lm", type=float, default=1.0, help="causal LM loss on the target sentence")
+    g.add_argument("--lambda_lb", type=float, default=None, help="default: --lb_loss_coef")
+    g.add_argument("--trusted_target_weight", type=float, default=1.0,
+                   help="OT weight of targets with flag(t)=0 (already competent); 1.0 disables the guard rail")
+
+
+def macro_config(args) -> MacroConfig:
+    return MacroConfig(alpha=args.alpha, beta=args.beta, eta_quantile=args.eta_quantile, tau0=args.tau0,
+                       delta=args.delta, max_anchors=args.max_anchors, eps=args.macro_eps, n_iters=args.macro_iters,
+                       debias=args.debias)
+
+
+def discover_mixture(model, decoder, lm_head, tokenizer, gates, ot_layers: Sequence[int], languages: Sequence[str],
+                     args, info: DistInfo, n_probe: int, cost: Optional[torch.Tensor] = None):
+    """Stage 0 (sharded over ranks) + Stage 1. Returns (probe, cost, mixture), identical on every rank."""
+    texts = load_probe_texts(args.align_data_dir, args.probe_source, languages, n_probe, args.seed)
+    mine = {l: texts[l] for i, l in enumerate(texts) if i % info.world_size == info.rank}
+    centroids = cost is None and args.expert_repr == "centroid"
+    part = probe_languages(model, decoder, lm_head, tokenizer, gates, ot_layers, mine, info.device,
+                           args.probe_batch_size, args.probe_max_length, args.ppl_unit, centroids,
+                           desc=f"stage0 probe [rank {info.rank}]") if mine else None
+    probe = ProbeResult.merge(all_gather_objects(part, info)).reorder(list(texts))
+    if cost is None:
+        cost = expert_cost(gates, ot_layers, args.expert_repr, probe)
+    return probe, cost, macro_stage(probe, cost, macro_config(args))
+
+
+class NestedOTMoEObjective(AlignObjective):
+    name = "nested_otmoe"
+    METRICS = ("ot_loss", "bitext_lm_loss", "lb_loss", "anchors_per_item")
+
+    # ------------------------------------------------------------------------------------ setup
+    def setup(self, ctx: TrainContext) -> None:
+        a = ctx.args
+        self.ctx, self.args, self.info = ctx, a, ctx.dist
+        self.params = [p for p in ctx.model.parameters() if p.requires_grad]
+        self.languages = [canonical_lang(l) for l in a.languages]
+        self.ot_layers = parse_layers(a.ot_layers, ctx.moe.num_layers) or [l for l in ctx.lora_layers if l in ctx.gates]
+        self.lb_layers = [l for l in ctx.lora_layers if l in ctx.gates]
+        self.lambda_lb = a.lb_loss_coef if a.lambda_lb is None else a.lambda_lb
+        self.mixture_dir = os.path.join(ctx.output_dir, "mixture")
+        os.makedirs(self.mixture_dir, exist_ok=True)
+
+        # Stage 0/1
+        if a.mixture_path:
+            self.mixture = Mixture.load(a.mixture_path)
+            self.cost = expert_cost(ctx.gates, self.ot_layers, "router") if a.expert_repr == "router" else None
+            if self.cost is None:
+                _, self.cost, _ = self._discover(a.probe_samples)
+            missing = [l for l in self.languages if l not in self.mixture.languages]
+            if missing:
+                raise ValueError(f"{a.mixture_path} has no entry for {missing}")
+            logger.info(f"loaded mixture from {a.mixture_path}")
+        else:
+            _, self.cost, self.mixture = self._discover(a.probe_samples)
+        self._save_mixture("initial")
+        self.cost_dev = self.cost.to(ctx.dist.device)
+
+        # N-way pool
+        caps = {}
+        for item in a.max_records or []:
+            src, n = item.split("=")
+            caps[src] = int(n)
+        sig = {"v": 1, "src": a.align_sources, "langs": sorted(self.languages), "caps": caps, "seed": a.seed,
+               "files": file_signature(source_paths(a.align_data_dir, a.align_sources))}
+        self.records: List[Dict[str, str]] = cached_build(
+            ctx.cache_path("nway", sig),
+            lambda: load_nway_records(a.align_data_dir, a.align_sources, self.languages, 2, caps, a.seed), ctx.dist)
+
+        targets = set(canonical_lang(l) for l in (a.target_languages or self.languages))
+        rec_ids, tgt_ids = [], []
+        lang_index = {l: i for i, l in enumerate(self.languages)}
+        for ri, rec in enumerate(self.records):
+            for t in rec:
+                if t in targets and self.mixture.anchors_for(t, rec.keys()):
+                    rec_ids.append(ri)
+                    tgt_ids.append(lang_index[t])
+        if not rec_ids:
+            raise RuntimeError("no (tuple, target) item has an eligible anchor -- check languages / eta_quantile")
+        self.item_rec = np.asarray(rec_ids, dtype=np.int64)
+        self.item_tgt = np.asarray(tgt_ids, dtype=np.int32)
+        self.plan = BalancedStreamPlan(len(self.item_rec), ctx.dist.world_size, ctx.dist.rank, a.seed,
+                                       a.align_batch_size, self.item_tgt if a.target_balance else None, stream_tag=3)
+        counts = np.bincount(self.item_tgt, minlength=len(self.languages))
+        logger.info(f"Nested-OTMoE: |Lambda|={len(self.languages)}, M={self.ot_layers}, {len(self.records)} N-way tuples, "
+                    f"{len(self.item_rec)} (tuple, target) items (per target: min {counts.min()}, max {counts.max()})")
+        logger.info("anchor mixtures (top-3 of w(t)):\n" + self.mixture.summary())
+
+    def _discover(self, n_probe: int):
+        c = self.ctx
+        cost = getattr(self, "cost", None)
+        return discover_mixture(c.model, c.decoder, c.lm_head, c.tokenizer, c.gates, self.ot_layers, self.languages,
+                                self.args, self.info, n_probe, cost)
+
+    def _save_mixture(self, tag: str) -> None:
+        if self.info.is_main:
+            self.mixture.save(os.path.join(self.mixture_dir, f"mixture_{tag}.json"))
+            self.mixture.save(os.path.join(self.mixture_dir, "mixture.json"))
+
+    def natural_steps_per_epoch(self) -> int:
+        return self.plan.natural_steps_per_epoch()
+
+    def start_epoch(self, epoch: int, n_steps: int) -> None:
+        self.batches = self.plan.epoch_batches(epoch, n_steps)
+
+    def after_step(self, global_step: int) -> None:
+        if self.args.refresh_every and global_step % self.args.refresh_every == 0:
+            _, _, self.mixture = self._discover(self.args.refresh_probe_samples)
+            self._save_mixture(f"step{global_step}")
+            logger.info(f"[step {global_step}] mixture refreshed")
+
+    # ------------------------------------------------------------------------------------ loss
+    def _encode(self, texts: List[str]):
+        enc = self.ctx.tokenizer(texts, return_tensors="pt", padding=True, truncation=True,
+                                 max_length=self.args.align_max_length)
+        dev = self.info.device
+        return enc["input_ids"].to(dev), enc["attention_mask"].to(dev)
+
+    def _anchor_routing(self, texts: List[str]):
+        """Router probabilities of the anchors at every OT layer: {l: [Na, Ta, E]}, mask [Na, Ta]."""
+        ids, mask = self._encode(texts)
+        model = self.ctx.model
+        detach = self.args.detach_anchor
+        was_training = model.training
+        if detach:
+            model.eval()  # deterministic teacher (no LoRA dropout)
+        try:
+            with (torch.no_grad() if detach else contextlib.nullcontext()):
+                with RouterTap(self.ctx.gates, self.ot_layers, stop_after=max(self.ot_layers)) as tap:
+                    self.ctx.decoder(input_ids=ids, attention_mask=mask, use_cache=False)
+        finally:
+            model.train(was_training)
+        B, T = ids.shape
+        return {l: F.softmax(tap.logits[l].float(), dim=-1).view(B, T, -1) for l in self.ot_layers}, mask
+
+    def _micro_batch(self, items: List[tuple]) -> Dict[str, torch.Tensor]:
+        a, ctx = self.args, self.ctx
+        tgt_texts, anc_texts, anc_item, anc_w, trust = [], [], [], [], []
+        for i, (rec, t) in enumerate(items):
+            tgt_texts.append(rec[t])
+            trust.append(1.0 if self.mixture.flag(t) else a.trusted_target_weight)
+            for x, w in self.mixture.anchors_for(t, rec.keys()).items():
+                anc_texts.append(rec[x])
+                anc_item.append(i)
+                anc_w.append(w)
+        dev = self.info.device
+
+        ids, mask = self._encode(tgt_texts)
+        tap_layers = sorted(set(self.ot_layers) | set(self.lb_layers))
+        with RouterTap(ctx.gates, tap_layers) as tap:
+            hidden = ctx.decoder(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
+
+        # causal LM loss on the target sentence
+        lm = torch.zeros((), device=dev)
+        if a.lambda_lm:
+            tmask = (mask[:, 1:] * mask[:, :-1]).bool()
+            logits = ctx.lm_head(hidden[:, :-1][tmask]).float()
+            lm = F.cross_entropy(logits, ids[:, 1:][tmask].to(logits.device)).to(dev)
+        lb = torch.zeros((), device=dev)
+        if self.lambda_lb and self.lb_layers:
+            lb = compute_load_balancing_loss([tap.logits[l] for l in self.lb_layers], mask,
+                                             ctx.moe.num_experts, ctx.moe.top_k).to(dev)
+
+        ot = torch.zeros((), device=dev)
+        if anc_texts:
+            q_anc, amask = self._anchor_routing(anc_texts)
+            item_idx = torch.tensor(anc_item, device=dev)
+            w = torch.tensor(anc_w, device=dev, dtype=torch.float32)
+            B, T = ids.shape
+            a_marg = uniform_marginals(mask[item_idx])           # [Na, Tt]
+            b_marg = uniform_marginals(amask)                     # [Na, Ta]
+            log_prior = diagonal_log_prior(mask[item_idx], amask, a.prior_tension) if a.prior == "diagonal" else None
+            per_item = torch.zeros(B, device=dev)
+            for li, l in enumerate(self.ot_layers):
+                q_t = F.softmax(tap.logits[l].float(), dim=-1).view(B, T, -1)[item_idx]  # [Na, Tt, E]
+                kappa = q_t @ self.cost_dev[li] @ q_anc[l].transpose(1, 2)              # [Na, Tt, Ta]
+                with torch.no_grad():
+                    plan, _ = entropic_ot(kappa.detach(), a_marg, b_marg, a.micro_eps, a.micro_iters,
+                                          log_prior, a.prior_rho)
+                per_anchor = (plan * kappa).sum(dim=(-2, -1))                            # [Na]
+                per_item = per_item.index_add(0, item_idx, w * per_anchor)
+            ot = (torch.tensor(trust, device=dev) * per_item).mean()
+
+        total = a.lambda_lm * lm + self.lambda_lb * lb + a.lambda_ot * ot
+        return {"loss": total, "ot_loss": ot.detach(), "bitext_lm_loss": lm.detach(), "lb_loss": lb.detach(),
+                "anchors_per_item": torch.tensor(len(anc_texts) / max(len(items), 1))}
+
+    def step(self, k: int) -> Dict[str, float]:
+        ids = self.batches[k].tolist()
+        items = [(self.records[self.item_rec[i]], self.languages[self.item_tgt[i]]) for i in ids]
+
+        def run(chunk):
+            out = self._micro_batch(chunk)
+            return out.pop("loss"), out
+
+        return accumulate_with_oom_retry(items, self.args.align_micro_batch_size, self.params, run,
+                                         self.METRICS, self.args.align_min_micro_batch_size)
+
+    def describe(self) -> Dict:
+        return {"languages": self.languages, "ot_layers": self.ot_layers, "macro": asdict(macro_config(self.args))}

@@ -1,0 +1,5 @@
+base: _base.yaml
+# Ablation "English-Task-SFT": the task step alone (MidAlign / Nested-OTMoE without their align step).
+method: sft
+output_dir: checkpoints/qwen15_moe/sft
+hub_model_id: ducanhdinh/Qwen1.5-MoE-A2.7B-Finetuning

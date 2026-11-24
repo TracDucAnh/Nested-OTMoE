@@ -1,0 +1,9 @@
+# Baseline: Router Steering (Bandarkar et al., ICLR 2026). Overlay: stack AFTER a model config,
+#   --config configs/eval/qwen15_moe.yaml --config configs/eval/router_steering.yaml
+run_name: router_steering
+steering: soft
+steer_lambda: 0.5
+steer_tau: 0.2           # tune per model (the run log prints #experts selected for several tau)
+steer_layers: [4, 19]    # 1-indexed inclusive
+steer_identify: per_task # or "mix" (one expert set from a balanced mix of the benchmarks)
+steer_id_samples: 1000

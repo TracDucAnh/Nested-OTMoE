@@ -1,0 +1,6 @@
+model_name_or_path: Qwen/Qwen1.5-MoE-A2.7B
+dtype: bfloat16
+benchmarks: [xnli, xquad, mmmlu]
+batch_size: 8          # log-likelihood scoring
+gen_batch_size: 32     # XQuAD / MT generation
+max_new_tokens: 32

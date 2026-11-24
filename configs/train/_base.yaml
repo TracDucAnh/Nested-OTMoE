@@ -1,0 +1,33 @@
+# Shared by every trained method (sft / midalign / nested_otmoe). Method configs only add their own keys,
+# so the English task step is identical across methods (same data order, LR schedule, LoRA budget).
+model_name_or_path: Qwen/Qwen1.5-MoE-A2.7B
+dtype: bfloat16
+seed: 42
+
+# English task step (SNLI + SQuAD + MMLU, loss on answer tokens only)
+tasks: snli,squad,mmlu
+snli_file: data/english_task/snli/train.json
+squad_file: data/english_task/squad/train.json
+mmlu_file: data/english_task/mmlu/auxiliary_train.json
+task_max_length: 512
+batch_size: 8            # examples per rank per task step
+lb_loss_coef: 0.01
+
+# optimization
+num_train_epochs: 3
+learning_rate: 2.0e-4
+warmup_ratio: 0.03
+weight_decay: 0.0
+gradient_clip_norm: 1.0
+
+# LoRA on the middle band M (0-indexed blocks). null = [L/3, 2L/3) = 8-15 on the 24-layer Qwen1.5-MoE.
+# Calibrate per backbone (slide 14), e.g. "6-17" from the JS-divergence U-shape.
+layers: null
+lora_r_router: 4
+lora_r_attn: 16
+lora_r_expert: 16
+lora_alpha: 32
+lora_dropout: 0.05
+
+save_steps: 200
+push_to_hub: false

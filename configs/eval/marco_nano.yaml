@@ -1,0 +1,7 @@
+model_name_or_path: ATH-MaaS/Marco-Nano-Instruct
+dtype: bfloat16
+benchmarks: [xnli, xquad, mmmlu]
+use_chat_template: true
+batch_size: 8
+gen_batch_size: 32
+max_new_tokens: 32

@@ -1,21 +1,30 @@
+# data download / processing
 datasets>=2.19.0,<4.0.0
 huggingface_hub>=0.23.0
-tqdm>=4.66.0
 pandas>=2.0.0
 pyarrow>=14.0.0
 langcodes
-language_data 
+language_data
 unicodedataplus
-python-dotenv
 gdown>=5.2.0
+python-dotenv
 
+# modeling / training
 torch>=2.1.0
 transformers==4.56.0
+peft>=0.11.0
 accelerate>=0.27.0
 safetensors>=0.4.0
 sentencepiece>=0.1.99
 numpy>=1.24.0
+pyyaml>=6.0
+tqdm>=4.66.0
+
+# evaluation / analysis
+sacrebleu>=2.4.0
 matplotlib
 matplotlib-venn
-sacrebleu
-peft
+# unbabel-comet   # optional: --comet_model for MT
+
+# tests
+pytest

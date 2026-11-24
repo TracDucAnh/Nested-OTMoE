@@ -1,0 +1,54 @@
+base: _base.yaml
+# Main method: Nested-OTMoE -- task step / multi-anchor token-level OT routing alignment.
+method: nested_otmoe
+output_dir: checkpoints/qwen15_moe/nested_otmoe
+hub_model_id: ducanhdinh/Qwen1.5-MoE-A2.7B-Nested-OTMoE
+
+# LoRA on attention + routed experts of the band only; routers stay frozen. Routing still moves through the
+# LoRA of the band (it changes the router inputs), and the expert geometry C^l stays exactly the base model's.
+lora_router: false
+
+# Language set Lambda (FLORES codes; aliases such as swa_Latn / ara_Arab are merged automatically).
+# Covers every XNLI / XQuAD / MMMLU language plus a few contact languages (nld, ita, por).
+languages: [eng_Latn, zho_Hans, fra_Latn, deu_Latn, spa_Latn, rus_Cyrl, arb_Arab, hin_Deva, vie_Latn,
+            tha_Thai, tur_Latn, ell_Grek, bul_Cyrl, swh_Latn, urd_Arab, ron_Latn, jpn_Jpan, kor_Hang,
+            ind_Latn, ita_Latn, por_Latn, ben_Beng, yor_Latn, nld_Latn]
+ot_layers: null              # middle band M for OT; null = the LoRA band
+
+# Stage 0 -- competence probing (unlabeled FLORES sentences)
+align_data_dir: data/processed_alignment
+probe_source: flores
+probe_samples: 200
+ppl_unit: token
+expert_repr: router          # mu_e = router rows ("centroid": routing-weighted mean hidden state)
+alpha: 1.0
+beta: 1.0
+
+# Stage 1 -- Wasserstein dissimilarity, mixture, roles
+eta_quantile: 0.75           # eta = upper quartile of routing entropies
+tau0: 1.0
+delta: 0.1
+max_anchors: 4
+macro_eps: 0.05
+macro_iters: 200
+debias: false
+mixture_path: null           # reuse scripts/probe.py output instead of probing at start
+refresh_every: 0             # re-run Stage 0/1 every K optimizer steps (stop-gradient), 0 = never
+
+# Stage 2 -- token-level OT on N-way bitext with role rotation
+align_sources: [flores, ntrex, ted]
+max_records: ["ted=20000"]
+align_batch_size: 32         # (tuple, target) items per rank per align step
+align_micro_batch_size: 16   # sized for 80 GB; halved automatically (exact accumulation) on OOM
+align_min_micro_batch_size: 1
+align_max_length: 128
+target_balance: true
+micro_eps: 0.1
+micro_iters: 20
+prior: none                  # "diagonal": fast_align-style KL prior (set prior_rho > 0)
+prior_rho: 0.0
+detach_anchor: true
+lambda_ot: 0.1
+lambda_lm: 1.0
+lambda_lb: null              # null = lb_loss_coef
+trusted_target_weight: 1.0

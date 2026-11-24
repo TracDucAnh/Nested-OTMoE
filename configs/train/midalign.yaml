@@ -1,0 +1,18 @@
+base: _base.yaml
+# Baseline: MidAlign (Liu & Niehues, 2025) -- task step / contrastive align step, English anchor.
+method: midalign
+output_dir: checkpoints/qwen15_moe/midalign
+hub_model_id: ducanhdinh/Qwen1.5-MoE-A2.7B-MidAlign
+
+align_data_dir: data/processed_alignment
+align_sources: [flores, ntrex, ted]
+anchor_lang: eng_Latn
+align_pairs_per_lang: 500
+align_batch_size: 128        # pairs per rank per align step
+align_micro_batch_size: 32   # contrastive mini-batch = in-batch negatives (paper: 32)
+align_max_length: 256
+align_layer: null            # 0-indexed block; null = middle of the LoRA band (11 for 8-15)
+align_temperature: 1.5       # paper: 1.5 for Qwen
+align_loss: oneway
+align_lang_balance: true
+mask_false_negatives: true
