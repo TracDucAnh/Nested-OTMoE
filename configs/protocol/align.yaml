@@ -1,0 +1,73 @@
+# Stage 1 of the clean protocol (docs/CLEAN_PROTOCOL.md §3): ONE alignment budget for every trained arm.
+# Only the objective differs between arms; data, order, steps, optimizer, LoRA placement and the
+# load-balancing term are identical. Backbone-specific values (model, middle_band) come from the plan.
+dtype: bfloat16
+seed: 42
+tasks: none                      # no task data during alignment
+lb_loss_coef: 0.01               # lambda_LB, same LB term (all MoE layers, target-language forward) for all arms
+
+# shared alignment set (FLORES-200 dev+devtest + NTREX-128 + TED, English-pivoted, 2000 items / language)
+align_set: data/alignment_set/xtreme40.json
+align_batch_size: 64             # items per optimizer step (plans set align_global_batch=64 / align_gpus per rank)
+align_micro_batch_size: 32       # = in-batch negatives of the contrastive arms (MidAlign uses mini-batches of 32);
+                                 # halved automatically on OOM (logged as micro_batch_size in train_log.jsonl)
+align_min_micro_batch_size: 1
+align_max_length: 128
+
+# optimization: 5 passes over the shared set (~78k items -> ~1.2k steps/epoch at global batch 64, ~6.1k steps,
+# ~390k item presentations). Reference points: MidAlign = 5 alignment epochs (10 alternating, early stop),
+# AFP = 10k steps x 128 (~1.3M pairs), SARA = 2 epochs x 256 over ~70k items; ours sits between them.
+num_train_epochs: 5
+learning_rate: 2.0e-4
+warmup_ratio: 0.03
+weight_decay: 0.0
+gradient_clip_norm: 1.0
+
+# LoRA: attention (q,k,v,o) + every FFN/expert (fused or not, shared expert included), ALL layers.
+# Routers are never adapted. Dropout 0 for every arm (PEFT cannot put dropout on fused expert tensors).
+layers: all
+lora_router: false
+include_shared_expert: true
+lora_r_attn: 16
+lora_r_expert: 16
+lora_r_router: 4                 # unused (lora_router false)
+lora_alpha: 32
+lora_dropout: 0.0
+
+save_steps: 600                  # ~ every half epoch
+resume_from_checkpoint: auto    # an interrupted alignment job resumes from its last checkpoint
+log_every: 10
+
+# ---- per-arm hyper-parameters: paper defaults, never tuned on evaluation data ----
+midalign_temperature: 1.5        # MidAlign (Liu & Niehues, 2025): 1.5 for Qwen, 0.1 for Llama (tuned on dev)
+afp_layer: 0                     # AFP (Li et al., NAACL 2024): first layer after the embeddings
+afp_temperature: 0.05
+afp_alpha: 1.5
+sara_lambda_js: 1.5              # SARA (2026), Sec. 4.3: lambda_JS fixed at 1.5 (best of {0.5,1,1.5,2})
+hidden_ot_eps: 0.05              # Dinh et al. (2026), hidden-state OT, stage order reversed (align -> fine-tune)
+hidden_ot_iters: 50
+hidden_ot_keep: 1.0
+
+# Nested-OTMoE (main method); values of configs/train/nested_otmoe.yaml
+align_data_dir: data/processed_alignment
+probe_source: flores
+probe_samples: 200
+ppl_unit: token
+expert_repr: router
+alpha: 1.0
+beta: 1.0
+eta_quantile: 0.75
+tau0: 1.0
+delta: 0.1
+max_anchors: 4
+macro_eps: 0.05
+macro_iters: 200
+debias: false
+micro_eps: 0.1
+micro_iters: 20
+prior: none
+prior_rho: 0.0
+detach_anchor: true
+lambda_ot: 0.1
+lambda_lm: 1.0
+trusted_target_weight: 1.0

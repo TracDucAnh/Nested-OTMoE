@@ -1,0 +1,55 @@
+# Stage 3 of the clean protocol (docs/CLEAN_PROTOCOL.md §6): ONE fine-tuning recipe per task, identical for all arms.
+# English training data only; model selection (best epoch) on the English dev set only; zero-shot transfer.
+# A fresh LoRA (attention + FFN/experts, all layers, no router) + a linear head on top of the merged aligned backbone.
+#
+# Epochs follow the official XTREME fine-tuning scripts (google-research/xtreme/scripts/train_*.sh):
+#   XNLI 5, PAWS-X 5, UD-POS 10, PAN-X 10, QA (SQuAD / TyDiQA) 3.
+# The same early-stopping rule for every arm (patience in epochs on the English dev score) caps the cost of the
+# long schedules; the reported model is always the best English-dev epoch.
+#
+# Batch sizes target ONE 80 GB GPU per job (A100/H100 80GB). XTREME uses batch 32 with full fine-tuning; with
+# LoRA we use batch 64 and the LR scaled linearly (1e-4 @ 32 -> 2e-4 @ 64), which halves the optimizer steps.
+# The micro-batch equals the batch (no accumulation) for a ~3B MoE; larger backbones lower it through the plan's
+# `batch_scale` (memory only: the effective batch and so the protocol are unchanged). If a micro-batch still
+# OOMs it is halved once and kept (logged as micro_batch_size_final / peak_mem_gb in results.json).
+# Batches are length-grouped (group_by_length), which removes most of the padding of random batches.
+defaults:
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.0
+  lr: 2.0e-4                 # LoRA (linear scaling of 1e-4 @ batch 32)
+  head_lr: 1.0e-3            # task head
+  weight_decay: 0.0
+  warmup_ratio: 0.1
+  max_grad_norm: 1.0
+  batch_size: 64             # effective batch (protocol)
+  micro_batch_size: 64       # memory knob (x plan batch_scale); halved automatically on OOM (exact accumulation)
+  eval_batch_size: 256       # x plan batch_scale; test sets are sorted by length, OOM-safe
+  group_by_length: true
+  max_length: 256
+  dev_max: 2000              # English dev examples used for epoch selection
+  patience: 2                # stop when the English dev score has not improved for 2 consecutive epochs
+
+xnli:                        # MNLI (English) -> XNLI 15 languages
+  max_train: 100000          # seeded subset (25% of MNLI), identical for all arms
+  epochs: 5
+pawsx:                       # PAWS (English, 49k) -> PAWS-X 7 languages
+  epochs: 5
+udpos:                       # UD English -> 33 languages
+  epochs: 10
+  patience: 3
+panx:                        # WikiANN English (20k) -> 40 languages
+  epochs: 10
+  patience: 3
+squad:                       # SQuAD v1.1 (full 88k) -> XQuAD (11) + MLQA (7)
+  epochs: 3
+  max_length: 384
+  doc_stride: 128
+  micro_batch_size: 32       # 384-token windows: 2 micro-batches per step on a ~3B MoE
+  eval_batch_size: 128
+tydiqa:                      # TyDiQA-GoldP English train (90%; 10% held out as dev) -> 9 languages
+  epochs: 3
+  max_length: 384
+  doc_stride: 128
+  micro_batch_size: 32
+  eval_batch_size: 128

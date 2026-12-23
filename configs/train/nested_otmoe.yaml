@@ -4,9 +4,6 @@ method: nested_otmoe
 output_dir: checkpoints/qwen15_moe/nested_otmoe
 hub_model_id: ducanhdinh/Qwen1.5-MoE-A2.7B-Nested-OTMoE
 
-# LoRA on attention + routed experts of the band only; routers stay frozen. Routing still moves through the
-# LoRA of the band (it changes the router inputs), and the expert geometry C^l stays exactly the base model's.
-lora_router: false
 
 # Language set Lambda (FLORES codes; aliases such as swa_Latn / ara_Arab are merged automatically).
 # Covers every XNLI / XQuAD / MMMLU language plus a few contact languages (nld, ita, por).

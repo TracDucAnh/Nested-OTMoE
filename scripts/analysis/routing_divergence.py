@@ -108,26 +108,18 @@ def clear_memory():
 
 
 class RoutingRecorder:
-    """Forward hooks on every MoE router (`mlp.gate`, nn.Linear) that store, per sequence,
-    the token-averaged post-softmax routing distribution q in [0,1]^E for each layer."""
+    """Forward hooks on every MoE router (Qwen/Mixtral `mlp.gate`, Granite `block_sparse_moe.router.layer`)
+    that store, per sequence, the token-averaged post-softmax routing distribution q in [0,1]^E per layer."""
 
     def __init__(self, model):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
+        from otmoe.modeling.moe import get_router_gates
+
         self.backbone = model.model
-        self.gates = {}
-        for li, layer in enumerate(self.backbone.layers):
-            gate = getattr(getattr(layer, "mlp", None), "gate", None)
-            if gate is None:
-                continue  # dense MLP layer
-            if not isinstance(gate, torch.nn.Linear):
-                raise RuntimeError(
-                    f"Layer {li}: router is {type(gate).__name__}, expected nn.Linear "
-                    "(use transformers>=4.40,<5)."
-                )
-            self.gates[li] = gate
-        if not self.gates:
-            raise RuntimeError("No MoE router (`layer.mlp.gate`) found.")
+        self.gates = get_router_gates(model)   # {layer index: router module}; raises if the model has none
         self.layer_ids = sorted(self.gates)
-        self.num_experts = self.gates[self.layer_ids[0]].out_features
+        g0 = self.gates[self.layer_ids[0]]
+        self.num_experts = getattr(g0, "out_features", None) or g0.weight.shape[0]
         self._mask, self._q = None, {}
         for li, g in self.gates.items():
             g.register_forward_hook(self._make_hook(li))

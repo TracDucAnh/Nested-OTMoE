@@ -23,7 +23,12 @@ gradient_clip_norm: 1.0
 # LoRA on the middle band M (0-indexed blocks). null = [L/3, 2L/3) = 8-15 on the 24-layer Qwen1.5-MoE.
 # Calibrate per backbone (slide 14), e.g. "6-17" from the JS-divergence U-shape.
 layers: null
-lora_r_router: 4
+# Every method: LoRA on attention (q,k,v,o) + every FFN (routed experts and the shared expert).
+# Routing gates (mlp.gate, mlp.shared_expert_gate) are never adapted, so routing changes only through the
+# LoRA of attention/FFN, identically for all methods.
+lora_router: false
+include_shared_expert: true
+lora_r_router: 4             # unused while lora_router is false
 lora_r_attn: 16
 lora_r_expert: 16
 lora_alpha: 32

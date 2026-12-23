@@ -9,6 +9,7 @@ venv/
 # data and run outputs
 /data/
 /checkpoints/
+/runs/
 /results/*
 !/results/analysis/
 *.json

@@ -1,0 +1,334 @@
+# Clean protocol — Nested-OTMoE và các baseline alignment đa ngữ trên MoE LLM
+
+Tài liệu này mô tả protocol thực nghiệm mới thay cho protocol cũ của đồ án: những điểm yếu đã sửa, pipeline 4
+stage, baseline pool (toàn prior work), ngân sách huấn luyện chung, benchmark, thống kê, và lộ trình backbone
+3B → 8B → 14–30B. Cách chạy thí nghiệm small-scale nằm trong [SMALL_SCALE.md](SMALL_SCALE.md).
+
+---
+
+## 0. Tóm tắt thay đổi
+
+| Hạng mục | Protocol cũ | Protocol mới |
+|---|---|---|
+| Thứ tự stage | Task SFT tiếng Anh và alignment **xen kẽ trong cùng một lần train** | Tách hẳn: **align (không dữ liệu task) → đo biểu diễn → fine-tune từng task → đánh giá** |
+| Baseline | Nhiều biến thể của chính phương pháp (SFT, các ablation) | 6 prior work: MidAlign, AFP, SARA, Hidden-OT (Dinh et al.), Router Steering, INCLINE + 2 tham chiếu (no-align, CPT) + 1 ablation |
+| Benchmark | XNLI / XQuAD / MMMLU bằng prompting zero-shot ngay sau alignment | **XTREME** (fine-tune tiếng Anh → zero-shot cross-lingual), cộng XCOPA / XStoryCloze / MMMLU / MMLU-en cho LLM |
+| FLORES | Vừa nằm trong dữ liệu align vừa có thể dùng để đánh giá | FLORES **chỉ** dùng để align; mọi benchmark dựng trên FLORES (Belebele, MT trên FLORES, MEXA-FLORES) bị bỏ |
+| Dữ liệu align | Mỗi method một cách lấy mẫu | **Một file chung** (`xtreme40.json`, có sha256), cùng item, cùng thứ tự, cùng số bước |
+| LoRA | Middle band; một số method có LoRA trên router | Attention + FFN/expert ở **mọi layer**, **không bao giờ** đặt LoRA lên router; dropout 0 cho mọi arm |
+| Backbone | Một mô hình (Qwen1.5-MoE 14B) | Bậc thang 3B → 8B → 14–30B, có tiêu chí go/no-go giữa các bậc |
+| Thống kê | 1 seed, không kiểm định | Seed 42 → thêm 43, 44; paired bootstrap; phân tích near/far theo khoảng cách routing |
+| Checkpoint | Mỗi method tự lưu | Adapter sau align được push lên HF Hub (private) = điểm khởi đầu chung của fine-tune |
+
+---
+
+## 1. Điểm yếu của thực nghiệm cũ và cách sửa
+
+1. **Alignment bị trộn với học task.** Ở protocol cũ, align step chạy xen với task step tiếng Anh (SNLI + SQuAD +
+   MMLU), nên không tách được phần cải thiện do alignment với phần do học task. SFT-only lại thắng ở cả ba
+   benchmark, điều này cho thấy tín hiệu đo được chủ yếu đến từ task step.
+   → Alignment giờ là một stage riêng, **không có dữ liệu task**. Mọi arm đi qua đúng một quy trình fine-tune giống
+   nhau, nên hiệu số giữa các arm chỉ còn là hiệu ứng của alignment.
+2. **Đánh giá zero-shot ngay sau alignment là phép đo sai.** Một mô hình chỉ được align (không học task) thì làm
+   XNLI/XQuAD bằng prompting dở với mọi method, nên không phân biệt được method tốt với method kém.
+   → Theo đúng tinh thần XTREME: task nào có tập train tiếng Anh thì fine-tune trên tiếng Anh rồi đánh giá
+   zero-shot trên các ngôn ngữ đích. Chỉ benchmark không có tập train mới đánh giá zero-shot.
+3. **Baseline là biến thể của chính mình.** So với SFT hay các ablation không chứng minh được gì so với tài liệu.
+   → Baseline pool gồm 6 prior work dùng chung được phần align (mục 4). Ablation (`nested_otmoe_en`) được báo cáo
+   riêng.
+4. **Ngân sách không đều.** Số bước, dữ liệu và vị trí LoRA (có method có LoRA router) khác nhau giữa các method.
+   → Một file cấu hình align chung ([configs/protocol/align.yaml](../configs/protocol/align.yaml)): cùng tập item,
+   cùng thứ tự (`PLAN_STREAM_TAG=7`, seed cố định), cùng 5 epoch, cùng batch 64, cùng LR, cùng LoRA r=16 trên
+   attention + FFN ở mọi layer, cùng số hạng load-balancing. Arm này khác arm kia **chỉ ở hàm mục tiêu**.
+5. **Nhiễm dữ liệu FLORES.** FLORES-200 nằm trong dữ liệu align, nên Belebele (dựng từ câu FLORES) và MT trên
+   FLORES không còn là phép đo sạch. Belebele cũng không thuộc XTREME.
+   → Bỏ toàn bộ benchmark dựng trên FLORES.
+6. **Một backbone, một seed, không kiểm định.**
+   → Bậc thang backbone, 3 seed cho bảng cuối, paired bootstrap, báo cáo mean ± std.
+7. **Chọn siêu tham số không minh bạch.** → Baseline dùng giá trị mặc định của bài gốc. Các phương pháp
+   inference-time được chọn một lần trên dev (XNLI dev cho XTREME, XCOPA dev cho zero-shot) với lưới 4 cấu hình
+   như nhau. Không có gì được chọn trên test.
+
+---
+
+## 2. Pipeline
+
+```
+backbone (base, không chỉnh)
+  │
+  ├─ Stage 1  ALIGN  (mỗi arm có huấn luyện; dữ liệu chung, ngân sách chung)  ── push adapter → HF Hub
+  │             none | cpt | midalign | afp | sara | hidden_ot | nested_otmoe | nested_otmoe_en
+  │
+  ├─ Stage 2  REPRESENTATION  Tatoeba / BUCC retrieval, routing divergence  (trước khi fine-tune)
+  │
+  ├─ Stage 3  XTREME FINE-TUNE  (base + adapter align đã merge) + LoRA mới + head; train EN, chọn epoch trên EN dev
+  │             → zero-shot trên mọi ngôn ngữ đích
+  │             router_steering / incline: áp lên mô hình fine-tune của arm `none` (không huấn luyện thêm)
+  │
+  └─ Stage 4  ZERO-SHOT LLM  XCOPA, XStoryCloze, MMMLU (+ MMLU-en = giữ năng lực tiếng Anh)
+                router_steering / incline: áp lên base model
+```
+
+Mọi stage sau đều nạp backbone bằng `load_backbone(base, init_adapter)`: lấy base model rồi merge adapter align
+(repo HF hoặc thư mục local). Checkpoint fine-tune và kết quả đánh giá chỉ lưu local, không push.
+
+---
+
+## 3. Stage 1 — Alignment
+
+### 3.1 Dữ liệu chung, không thiên vị
+
+| | |
+|---|---|
+| Nguồn | FLORES-200 (dev + devtest), NTREX-128, TED-2025 (N-way); **có FLORES** |
+| Ngôn ngữ đích | 39 ngôn ngữ XTREME (40 trừ English); mã được chuẩn hoá (`fas→pes`, `ara→arb`, `swa→swh`, `msa/zlm→zsm`, `fil→tgl`, …) |
+| Pivot | Mỗi item = (bản ghi song song chứa English + ngôn ngữ đích t, t). jv chỉ có trong FLORES |
+| Kích thước | ≤ 2000 item / ngôn ngữ (lấy mẫu có seed), tổng ≈ 78k item |
+| Tạo một lần | `scripts/data/prepare_alignment_set.py` → `data/alignment_set/xtreme40.json` + `.manifest.json` (số lượng theo nguồn/ngôn ngữ, ngôn ngữ thiếu dữ liệu, `sha256_16`) |
+| Đảm bảo | Mọi arm đọc đúng file này; `DONE.json` của mỗi lần align ghi lại hash để kiểm tra |
+
+Các method dùng **cùng** item. Method nào chỉ cần câu đích (CPT, SARA) thì bỏ qua câu English. Method nào cần
+cặp (MidAlign, AFP, Hidden-OT) thì dùng cặp (English, t). Nested-OTMoE dùng bản ghi N-way để chọn hỗn hợp anchor.
+
+### 3.2 Ngân sách chung (mọi arm có huấn luyện)
+
+| Tham số | Giá trị | Ghi chú |
+|---|---|---|
+| Epoch | **5** lượt qua tập chung | ≈ 1.2k bước/epoch, ≈ 6.1k bước, ≈ 390k lượt item |
+| Batch toàn cục | 64 item; micro-batch 32 (= 32 in-batch negative cho các arm contrastive, như MidAlign) | Không đổi khi dùng nhiều GPU (`align_global_batch / align_gpus` mỗi rank) |
+| Độ dài tối đa | 128 token | |
+| Optimizer | AdamW, LR 2e-4, warmup 3%, linear decay, clip 1.0 | |
+| LoRA | r=16, α=32, dropout 0, attention (q,k,v,o) + mọi FFN/expert (gồm expert dạng fused của Granite qua PEFT `target_parameters`, và shared expert), **mọi layer**, **không router** | |
+| Load balancing | λ_LB = 0.01, tính trên mọi layer MoE, ở lượt forward của ngôn ngữ đích, **giống nhau cho mọi arm** | |
+| Seed | 42 (vòng đầu) → 43, 44 (bảng cuối) | |
+| OOM | Micro-batch tự giảm một nửa, tích luỹ gradient chính xác | Kết quả không phụ thuộc vào GPU |
+
+Không arm nào được tăng giảm bước hay dữ liệu. Khác biệt duy nhất là hàm mục tiêu (mục 4).
+
+**Vì sao 5 epoch.** Ngân sách align của các bài gốc:
+
+| Bài | Ngân sách align | Batch | LR | Tham số train |
+|---|---|---|---|---|
+| MidAlign (repo `dannigt/mid-align`) | 10 epoch xen kẽ task/align = **5 epoch align**, early stop theo dev loss | 128 (contrastive mini-batch 32) | 5e-4 | LoRA r=8 |
+| AFP (NAACL'24, App. A) | **10k bước** (≈ 1.3M cặp, nhiều lượt qua ≈ 167k–1M cặp) | 128 | 1e-5 | full FT |
+| SARA (§4.3) | **2 epoch** trên ≈ 14k mẫu/ngôn ngữ | 256 | 2e-5 | full FT |
+
+Protocol chọn 5 epoch × 78k item (≈ 390k lượt), nằm giữa SARA và AFP và trùng số epoch align của MidAlign.
+Không thể early stop vì align không có dev của task. Mọi arm vì vậy dùng ngân sách cố định, và checkpoint được
+lưu mỗi ≈ nửa epoch để vẽ động học huấn luyện. Nếu ở small-scale mà representation (Stage 2) còn tăng rõ giữa
+epoch 4 và 5 thì tăng lên 8 epoch cho mọi arm ở bậc 8B.
+
+### 3.3 Checkpoint khởi đầu trên Hugging Face
+
+Khi align xong, `scripts/align.py` push adapter cuối cùng lên `<namespace>/otmoe-<tag>-<arm>-s<seed>` (private),
+rồi kiểm tra lại rằng `adapter_config.json` đã có trên Hub (thử 3 lần). Sau đó nó ghi `DONE.json` gồm
+`adapter_hub`, `adapter_local` và hash tập align. Fine-tune và đánh giá nạp từ repo Hub này. Nếu push thất bại,
+pipeline vẫn chạy tiếp bằng adapter local và ghi cảnh báo vào log.
+
+---
+
+## 4. Baseline pool
+
+Tiêu chí: là prior work có peer review hoặc preprint gần đây; can thiệp vào **biểu diễn hoặc routing đa ngữ**;
+và tách được phần align task-free (hoặc là phương pháp inference-time). Ngoại lệ có chủ đích: CPT là tham chiếu
+kiểm soát "chỉ cần thấy thêm văn bản đa ngữ".
+
+| Arm | Bài gốc | Loại | Hàm mục tiêu trong protocol | Trung thành / khác biệt |
+|---|---|---|---|---|
+| `none` | — | tham chiếu | Không align | Mọi Δ được tính so với arm này |
+| `cpt` | — | tham chiếu | LM trên câu đích của tập chung + λ_LB·LB | Kiểm soát hiệu ứng "thêm dữ liệu đa ngữ" |
+| `midalign` | Liu & Niehues (ACL 2025), *Middle-layer representation alignment for cross-lingual transfer in fine-tuned LLMs* | train | InfoNCE trên mean-pool của layer giữa, cặp (en, t), τ = 1.5 | Bài gốc xen kẽ với task; ở đây chỉ giữ phần align (đúng tinh thần protocol mới) |
+| `afp` | Li et al. (NAACL 2024), *Align after Pre-train* | train | MCL: InfoNCE ở layer đầu tiên sau embedding, mean-pool, cosine, τ = 0.05, in-batch negative; CIF: ngữ cảnh English + "Answer in ⟨lang⟩:" → câu đích, loss trên token đáp án; L = L_MCL + 1.5·L_CIF (+ λ_LB·LB) | Bài gốc trộn thêm dữ liệu instruction; ở đây CIF dựng từ chính tập song song chung (p_src = 0) |
+| `sara` | SARA (Findings ACL 2026) | train | Prior routing tiếng Anh = phân phối softmax dày, trung bình theo token, tính offline từ mô hình đông lạnh; JS(prior_en ‖ routing_t) trên middle band; L = LM + λ_LB·LB + λ_JS·JS | λ_JS = **1.5** (§4.3 của bài) |
+| `hidden_ot` | Dinh et al. (2026) | train | OT entropic (Sinkhorn, ε = 0.05, 50 vòng, plan không gradient) giữa token đích và token English ở hidden state layer giữa, chi phí 1 − cos; + MSE giữ biểu diễn English so với mô hình đông lạnh; + λ_LB·LB | **Đảo thứ tự stage**: bài gốc fine-tune trước rồi align sau; ở đây align trước rồi fine-tune, để khớp protocol chung |
+| `router_steering` | Bandarkar et al. (ICLR 2026), *Multilingual Routing in Mixture-of-Experts* | inference | Tìm expert đặc thù task (tần suất kích hoạt trên prompt task tiếng Anh trừ câu English tổng quát của tập chung); soft steering trên middle band | Không huấn luyện. Lưới {τ ∈ 0.1, 0.2} × {λ ∈ 0.5, 1.0} |
+| `incline` | Wang et al. (ACL 2025), *INCLINE* | inference | W_l theo bình phương tối thiểu trên hidden state token cuối của 500 cặp song song/ngôn ngữ (lấy từ tập chung); h ← h + α·W_l h ở token cuối, mọi layer | Không huấn luyện. Lưới α ∈ {0.1, 0.25, 0.5, 1.0}. Chỉ áp dụng cho task cấp câu (XNLI, PAWS-X) và zero-shot; với POS/NER/QA thì N/A |
+| **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB | Dùng tập chung, middle band mặc định |
+| `nested_otmoe_en` | ablation | train | Như trên nhưng anchor cố định = English | Tách riêng đóng góp của "nhiều anchor" |
+
+**Đã xem xét nhưng loại** (ghi trong phần Related Work):
+- RA-MoE (2026): cần nhãn task trong lúc align, không tách được stage task-free.
+- Layerwise steering kiểu Chen et al.: trùng vai trò với INCLINE và Router Steering.
+- Alqahtani et al. (2021), LangRank / MAN-MoE: không áp dụng được cho decoder MoE LLM hiện đại.
+- Translate-train: là tham chiếu "upper bound" dùng dữ liệu dịch; tuỳ chọn ở bậc lớn, không có trong small-scale.
+
+Chọn siêu tham số: arm có huấn luyện dùng giá trị mặc định của bài gốc, không tinh chỉnh trên dữ liệu đánh giá.
+Arm inference-time được chọn **một lần** trên dev của ngôn ngữ đích, vì bài gốc của chúng làm vậy. Đây là lợi
+thế nhỏ dành cho baseline, nên kết luận về phương pháp chính chỉ thận trọng hơn.
+
+---
+
+## 5. Stage 2 — Chất lượng biểu diễn (trước fine-tune)
+
+| Phép đo | Dữ liệu | Cách tính |
+|---|---|---|
+| Retrieval | XTREME Tatoeba (36 ngôn ngữ, ≤1000 cặp) | Mean-pool hidden state, cosine NN giữa các cặp vàng, trung bình hai chiều x→en và en→x. Số chính = layer L//2 (cố định trước, giống nhau mọi arm); vẫn lưu đường cong theo mọi layer |
+| Retrieval | BUCC-2018 (de, fr, ru, zh) | Bản HF chỉ có cặp vàng ⇒ retrieval giữa các cặp vàng như Tatoeba, **không phải** F1 khai phá có nhiễu của bài gốc (ghi rõ trong bài) |
+| Routing divergence | Cặp Tatoeba | Phân phối routing softmax trung bình theo token; JS chuẩn hoá theo entropy (Bandarkar et al., Eq. 6–8), trung bình theo cặp, theo từng layer MoE |
+
+Routing divergence của backbone chưa align còn dùng để chia ngôn ngữ thành **near/far** (mục 8).
+
+---
+
+## 6. Stage 3 — XTREME: fine-tune tiếng Anh → zero-shot cross-lingual
+
+Mọi arm có cùng một công thức cho từng task ([configs/protocol/finetune.yaml](../configs/protocol/finetune.yaml)):
+backbone đã merge adapter align, LoRA **mới** (r=16, attention + FFN, mọi layer, không router) và một head tuyến
+tính. LR LoRA 2e-4, LR head 1e-3, warmup 10%, batch 64. Số epoch theo **script fine-tune chính thức của XTREME**
+(`google-research/xtreme/scripts/train_*.sh`: XNLI/PAWS-X 5, POS/NER 10, QA 3). XTREME dùng batch 32 với full
+fine-tune; ở đây batch 64 với LR LoRA nhân tuyến tính (1e-4 @ 32 → 2e-4 @ 64) để giảm một nửa số bước trên GPU
+80 GB. Batch được gom theo độ dài (`group_by_length`). Micro-batch là núm bộ nhớ theo backbone (`batch_scale` của
+plan) và không đổi batch hiệu dụng (xem [SMALL_SCALE.md](SMALL_SCALE.md) §4.1). Chọn epoch
+tốt nhất **chỉ trên English dev**. Mọi arm cùng một luật early stopping: dừng khi English dev không tăng trong 2
+epoch liên tiếp (3 với POS/NER). Tập con train được lấy mẫu theo seed nên giống hệt nhau giữa các arm.
+
+| Task | Train (EN) | Test (zero-shot) | Metric | Ngân sách |
+|---|---|---|---|---|
+| XNLI | MNLI (100k mẫu con = 25%, vì compute) | 15 ngôn ngữ | accuracy | 5 epoch, len 256 |
+| PAWS-X | PAWS (49k, đủ) | 7 | accuracy | 5 epoch |
+| UD-POS | UD English (đủ) | 33 | accuracy | 10 epoch |
+| PAN-X (WikiANN) | English (20k, đủ) | 40 | entity F1 | 10 epoch |
+| XQuAD + MLQA | SQuAD v1.1 (88k, đủ) | 11 + 7 | F1 / EM | 3 epoch, len 384, stride 128 |
+| TyDiQA-GoldP | English train (90%; 10% làm dev) | 9 | F1 / EM | 3 epoch |
+| Tatoeba, BUCC | — | (Stage 2) | accuracy | không fine-tune |
+
+Head: phân loại câu lấy hidden state token cuối; gán nhãn token dùng sub-token đầu của mỗi từ; QA dự đoán
+span start/end, tìm n-best 20×20, độ dài đáp án tối đa 30 token. Riêng zh/ja tính F1 theo ký tự.
+
+Arm inference-time: lấy mô hình fine-tune của `none` cho từng task. Cấu hình được chọn một lần trên XNLI dev
+(trung bình các ngôn ngữ khác English), ghi vào `selected.json`, rồi áp nguyên cho mọi task.
+
+---
+
+## 7. Stage 4 — Benchmark LLM zero-shot (không có tập train)
+
+Chấm điểm bằng log-likelihood chuẩn hoá theo độ dài của từng đáp án, zero-shot, không dùng chat template.
+
+| Benchmark | Ngôn ngữ | Ghi chú |
+|---|---|---|
+| XCOPA | 11 | Test để báo cáo; dev (100/ngôn ngữ) chỉ dùng để chọn cấu hình cho arm inference-time |
+| XStoryCloze | 11 (gồm en) | |
+| MMMLU (OpenAI) | 14 | Mẫu con có seed 2000 câu/ngôn ngữ, cùng chỉ số cho mọi arm và mọi seed |
+| MMLU-en | en | Đo mức **giữ năng lực tiếng Anh** sau align (2000 câu) |
+
+**Đã bỏ:** Belebele (dựng trên FLORES, không thuộc XTREME); MT trên FLORES; MEXA trên FLORES. Lý do: FLORES nằm
+trong dữ liệu align. Benchmark prompting XNLI/XQuAD của protocol cũ được thay bằng bản fine-tune của XTREME.
+
+---
+
+## 8. Báo cáo và thống kê
+
+- Điểm mỗi bộ dữ liệu = trung bình không trọng số theo ngôn ngữ đích, **không tính English**. English được báo
+  cáo riêng (EN dev, MMLU-en).
+- **XTREME score** = trung bình của 4 nhóm (phân loại, cấu trúc, QA, retrieval), như leaderboard XTREME.
+  **XTREME-FT** = trung bình 7 bộ có fine-tune; đây là tập mà mọi arm đều có.
+- Seed: mean ± std (std chỉ có khi có từ 2 seed trở lên).
+- Kiểm định: paired bootstrap 1000 lần, phân tầng theo ngôn ngữ, một phía, cho (i) mỗi arm so với `none` và
+  (ii) Nested-OTMoE so với baseline tốt nhất của từng bộ dữ liệu.
+- Near/far: chia ngôn ngữ tại trung vị routing divergence của backbone chưa align. Báo cáo Δ so với `none` cho
+  từng nhóm. Đây là kiểm định trực tiếp giả thuyết của phương pháp: nhiều anchor có lợi hơn với ngôn ngữ "xa".
+- Script `scripts/collect_and_analyze.py` sinh `report.md`, `tables.tex` (booktabs), `summary.json`,
+  `results_tidy.csv`, các hình và `README.md` (trang chỉ mục), rồi push lên repo kết quả (mục 8.2).
+
+### 8.1 Hình và diagnostics
+
+Mọi hình dùng một style chung ([src/otmoe/viz/__init__.py](../src/otmoe/viz/__init__.py)):
+- **Font**: Times New Roman (fallback Liberation Serif / STIX), math kiểu STIX, cỡ chữ lớn (16 pt, nhãn 18 pt).
+- **Màu cố định theo arm**: Nested-OTMoE luôn xanh; hai arm tham chiếu là màu xám.
+- **Scatter** dùng tối đa 3 màu, cộng English màu xám.
+- **Định dạng**: PNG 300 dpi + PDF vector.
+
+| Nhóm | Hình | Câu hỏi trả lời |
+|---|---|---|
+| representation (sau align) | `tsne_<3 ngôn ngữ>`: t-SNE câu Tatoeba của **từng arm** | Không gian câu các ngôn ngữ có trộn vào English không |
+| | `alignment_uniformity` (Wang & Isola, như AFP) | Align tốt hơn mà không sụp biểu diễn? |
+| | `retrieval_by_layer`, `routing_divergence_by_layer` | Hiệu ứng nằm ở layer nào, U-shape routing có phẳng ra không |
+| nested_otmoe | `macro_anchor_weights`, `macro_language_distance`, `macro_competence`, `macro_anchor_usage` | Hỗn hợp anchor tìm được có hợp lý về mặt ngôn ngữ học không |
+| | `sample_ot_plan_<lang>` (token × token, trước/sau), `sample_routing_<lang>` | Mẫu trực quan: OT ghép token nào với token nào, routing dịch về phía anchor ra sao |
+| | `micro_ot_per_language`, `micro_ot_per_layer` | Training có thật sự giảm OT cost, ở đâu |
+| training | `align_curves_<arm>`, `align_lb_loss_all_arms`, `finetune_dev_curves` | Hội tụ, OOM (micro-batch), LB đồng đều giữa các arm, epoch tốt nhất |
+| main | `xtreme_by_dataset`, `zeroshot_by_benchmark`, `gain_by_language_<task>`, `gain_vs_routing_divergence` | Kết quả chính, lợi ích theo ngôn ngữ near → far |
+
+Các script cũng **in** chẩn đoán ra log: công thức anchor, bảng OT trước/sau theo ngôn ngữ, bảng kết quả.
+
+### 8.2 Repo kết quả trên Hugging Face
+
+Kết quả nằm trong một **dataset repo riêng** `<namespace>/otmoe-results` (private), chỉ chứa kết quả, không có
+checkpoint:
+
+```
+README.md                    chỉ mục các run (granite3b, marco8b, ...)
+<tag>/README.md              bảng + mọi hình hiển thị trực tiếp
+<tag>/tables/                report.md, tables.tex, summary.json, results_tidy.csv
+<tag>/figures/{representation,nested_otmoe,main,training}/
+<tag>/raw/                   results.json mỗi job, selected.json, DONE.json/config.yaml/train_log của align, diag.json
+```
+
+Kết quả được push hai lần:
+1. Ngay khi xong Stage 1–2 (job `collect/represent`): không gian biểu diễn của mọi baseline và diagnostics của
+   Nested-OTMoE, lúc fine-tune vẫn đang chạy.
+2. Khi xong toàn bộ (job `collect`): bản cuối ghi đè lên `<tag>/`.
+
+---
+
+## 9. Bậc thang backbone và tiêu chí go/no-go
+
+| Bậc | Backbone | Cấu hình | Lý do |
+|---|---|---|---|
+| Small (~3B) | `ibm-granite/granite-3.1-3b-a800m-base` (3.3B tổng / 0.8B kích hoạt, 32 layer, 40 expert top-8, 12 ngôn ngữ) | [configs/plans/small_granite3b.yaml](../configs/plans/small_granite3b.yaml) | MoE đa ngữ nhỏ nhất có chất lượng tốt; expert dạng fused nên kiểm thử luôn được đường LoRA `target_parameters` |
+| Mid (~8B) | `ATH-MaaS/Marco-Nano-Base` (8.2B, Qwen3-MoE, 28 layer, 232 expert top-8) | [configs/plans/mid_marco8b.yaml](../configs/plans/mid_marco8b.yaml) | MoE đa ngữ chuyên biệt, expert mịn |
+| Large (14–17B) | `Qwen/Qwen1.5-MoE-A2.7B` (14.3B; nối được với kết quả cũ của đồ án), `ATH-MaaS/Marco-Mini-Base` (17.4B). `Qwen/Qwen3-30B-A3B-Base` (30.5B) chỉ chạy được nếu có GPU > 80 GB hoặc sharding (FSDP), hiện chưa hỗ trợ | [configs/plans/large_qwen15moe.yaml](../configs/plans/large_qwen15moe.yaml) | Mở rộng quy mô |
+
+OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
+
+**Go/no-go sau small-scale** (định trước, trước khi xem số):
+1. Nested-OTMoE > `none` trên XTREME-FT, p < 0.05 ở ít nhất một nửa số bộ dữ liệu.
+2. Nested-OTMoE ≥ baseline tốt nhất trên XTREME-FT (không thua có ý nghĩa thống kê).
+3. Nested-OTMoE > `nested_otmoe_en` (nhiều anchor có đóng góp thực).
+4. MMLU-en giảm không quá 1 điểm so với `none`.
+
+Đạt 1, 2, 4 thì lên 8B. Không đạt thì phân tích theo near/far và routing divergence trước khi tốn compute.
+
+---
+
+## 10. Checklist công bằng
+
+- [x] Một tập align, một hash, cùng thứ tự item, cùng số bước và batch cho mọi arm có huấn luyện
+- [x] LoRA cùng vị trí và rank, không router, dropout 0
+- [x] Cùng số hạng load-balancing
+- [x] Cùng công thức fine-tune theo task; chọn epoch chỉ trên English dev
+- [x] Tập con train/đánh giá lấy mẫu theo seed, giống hệt nhau giữa các arm
+- [x] Siêu tham số baseline = mặc định của bài gốc; arm inference-time chọn trên dev với lưới có cùng kích thước
+- [x] Không benchmark nào trùng nguồn với dữ liệu align (FLORES)
+- [x] Mọi sai khác so với bài gốc được liệt kê (mục 11)
+
+## 11. Các sai khác so với bài gốc (ghi vào bài)
+
+1. **Dinh et al.**: đảo thứ tự stage (align → fine-tune thay vì fine-tune → align).
+2. **AFP**: CIF dựng từ tập song song chung (không có dữ liệu instruction, nên không có p_src = 0.5 như bài gốc);
+   LoRA + ngân sách chung thay vì full FT 10k bước, LR 1e-5.
+3. **SARA**: λ_JS = 1.5 như bài gốc (§4.3). Khác ở chỗ: LoRA thay vì full FT, ngân sách chung (5 epoch) thay vì
+   2 epoch, và dữ liệu song song chung thay vì MMLU-ProX/GSM8K dịch.
+4. **MidAlign**: chỉ dùng phần align, không xen kẽ với task step. τ = 1.5 (giá trị bài gốc chọn cho Qwen; với
+   Llama là 0.1). Không early stop theo dev loss (ngân sách cố định chung).
+5. **Mọi arm**: LoRA dropout 0 (PEFT không hỗ trợ dropout trên tham số expert dạng fused); LB giống nhau.
+6. **BUCC**: retrieval trên cặp vàng (bản HF không có tập câu nhiễu).
+7. **jv**: chỉ có dữ liệu align từ FLORES.
+8. **INCLINE / Router Steering**: dữ liệu song song và câu English tổng quát lấy từ tập align chung (không dùng
+   tập riêng của bài gốc).
+
+## 12. Tài liệu tham khảo
+
+- Hu et al., 2020. XTREME. ICML. https://huggingface.co/datasets/google/xtreme ; script fine-tune: https://github.com/google-research/xtreme/tree/master/scripts
+- MidAlign code: https://github.com/dannigt/mid-align ; paper: https://aclanthology.org/2025.acl-long.778/
+- Wang & Isola, 2020. Alignment and uniformity on the hypersphere. ICML.
+- Li et al., 2024. Align after Pre-train (AFP). NAACL. https://aclanthology.org/2024.naacl-long.445/
+- Wang et al., 2025. INCLINE. ACL. https://aclanthology.org/2025.acl-long.270/
+- Liu & Niehues, 2025. MidAlign. ACL.
+- Bandarkar et al., 2026. Multilingual Routing in Mixture-of-Experts. ICLR. https://arxiv.org/abs/2510.04694
+- SARA, 2026. Findings of ACL. https://arxiv.org/abs/2606.25821
+- RA-MoE, 2026 (loại). https://arxiv.org/abs/2605.28306
+- Belebele (loại, dựng trên FLORES). https://aclanthology.org/2024.acl-long.44/
+- MEXA (loại, dựng trên FLORES). https://aclanthology.org/2025.findings-acl.1385/
+- Marco-MoE. https://arxiv.org/abs/2604.25578
+- Ponti et al., 2020. XCOPA. EMNLP. Lin et al., 2022. XStoryCloze. OpenAI MMMLU.

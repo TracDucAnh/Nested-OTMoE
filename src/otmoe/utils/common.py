@@ -108,10 +108,12 @@ def file_signature(paths: Sequence[str]) -> List:
 
 
 def parse_layers(spec: Optional[str], num_layers: int) -> Optional[List[int]]:
-    """'8,9,10' | '8-15' | '0-3,10,12-14' (inclusive ranges, 0-indexed blocks) -> sorted unique list.
+    """'8,9,10' | '8-15' | '0-3,10,12-14' | 'all' (inclusive ranges, 0-indexed blocks) -> sorted list.
     None / '' -> None (caller picks a default)."""
     if spec is None or str(spec).strip() == "":
         return None
+    if str(spec).strip().lower() == "all":
+        return list(range(num_layers))
     if isinstance(spec, (list, tuple)):
         spec = ",".join(str(s) for s in spec)
     indices = set()

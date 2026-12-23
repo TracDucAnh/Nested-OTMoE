@@ -96,6 +96,8 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--lambda_ot", type=float, default=0.1, help="per-layer OT value is in [0, 2], summed over M")
     g.add_argument("--lambda_lm", type=float, default=1.0, help="causal LM loss on the target sentence")
     g.add_argument("--lambda_lb", type=float, default=None, help="default: --lb_loss_coef")
+    g.add_argument("--fixed_anchors", nargs="*", default=None,
+                   help="ablation: replace the discovered mixture by these anchors (e.g. eng_Latn), equal weights")
     g.add_argument("--trusted_target_weight", type=float, default=1.0,
                    help="OT weight of targets with flag(t)=0 (already competent); 1.0 disables the guard rail")
 
@@ -130,9 +132,22 @@ class NestedOTMoEObjective(AlignObjective):
         a = ctx.args
         self.ctx, self.args, self.info = ctx, a, ctx.dist
         self.params = [p for p in ctx.model.parameters() if p.requires_grad]
+        self.shared = None
+        if getattr(a, "align_set", None):  # clean protocol: the alignment set shared by every arm
+            from otmoe.align.data import load_alignment_set
+
+            self.shared = load_alignment_set(a.align_set)
+            a.languages = self.shared["manifest"]["languages"]
         self.languages = [canonical_lang(l) for l in a.languages]
-        self.ot_layers = parse_layers(a.ot_layers, ctx.moe.num_layers) or [l for l in ctx.lora_layers if l in ctx.gates]
-        self.lb_layers = [l for l in ctx.lora_layers if l in ctx.gates]
+        L = ctx.moe.num_layers
+        band = parse_layers(a.ot_layers, L) or parse_layers(getattr(a, "middle_band", None), L)
+        if band is None and self.shared is not None:
+            from otmoe.modeling.moe import default_middle_band
+
+            band = default_middle_band(L)
+        self.ot_layers = [l for l in (band or ctx.lora_layers) if l in ctx.gates]
+        # clean protocol: load balancing over every MoE layer, like the other arms
+        self.lb_layers = sorted(ctx.gates) if self.shared is not None else [l for l in ctx.lora_layers if l in ctx.gates]
         self.lambda_lb = a.lb_loss_coef if a.lambda_lb is None else a.lambda_lb
         self.mixture_dir = os.path.join(ctx.output_dir, "mixture")
         os.makedirs(self.mixture_dir, exist_ok=True)
@@ -151,6 +166,20 @@ class NestedOTMoEObjective(AlignObjective):
             _, self.cost, self.mixture = self._discover(a.probe_samples)
         self._save_mixture("initial")
         self.cost_dev = self.cost.to(ctx.dist.device)
+
+        if self.shared is not None:
+            from otmoe.align.objectives import PLAN_STREAM_TAG
+
+            self.records = self.shared["records"]
+            lang_index = {l: i for i, l in enumerate(self.languages)}
+            self.item_rec = np.asarray([ri for ri, _ in self.shared["items"]], dtype=np.int64)
+            self.item_tgt = np.asarray([lang_index[t] for _, t in self.shared["items"]], dtype=np.int32)
+            self.plan = BalancedStreamPlan(len(self.item_rec), ctx.dist.world_size, ctx.dist.rank, a.seed,
+                                           a.align_batch_size, None, stream_tag=PLAN_STREAM_TAG)
+            logger.info(f"{self.name}: shared set, {len(self.item_rec)} items, M={self.ot_layers}, "
+                        f"anchors={'fixed ' + str(a.fixed_anchors) if a.fixed_anchors else 'mixture'}")
+            logger.info("anchor mixtures (top-3 of w(t)):\n" + self.mixture.summary())
+            return
 
         # N-way pool
         caps = {}
@@ -181,6 +210,13 @@ class NestedOTMoEObjective(AlignObjective):
         logger.info(f"Nested-OTMoE: |Lambda|={len(self.languages)}, M={self.ot_layers}, {len(self.records)} N-way tuples, "
                     f"{len(self.item_rec)} (tuple, target) items (per target: min {counts.min()}, max {counts.max()})")
         logger.info("anchor mixtures (top-3 of w(t)):\n" + self.mixture.summary())
+
+    def _anchors(self, t: str, rec: dict) -> Dict[str, float]:
+        fixed = getattr(self.args, "fixed_anchors", None)
+        if fixed:
+            xs = [canonical_lang(x) for x in fixed if canonical_lang(x) in rec and canonical_lang(x) != t]
+            return {x: 1.0 / len(xs) for x in xs}
+        return self.mixture.anchors_for(t, rec.keys())
 
     def _discover(self, n_probe: int):
         c = self.ctx
@@ -235,7 +271,7 @@ class NestedOTMoEObjective(AlignObjective):
         for i, (rec, t) in enumerate(items):
             tgt_texts.append(rec[t])
             trust.append(1.0 if self.mixture.flag(t) else a.trusted_target_weight)
-            for x, w in self.mixture.anchors_for(t, rec.keys()).items():
+            for x, w in self._anchors(t, rec).items():
                 anc_texts.append(rec[x])
                 anc_item.append(i)
                 anc_w.append(w)

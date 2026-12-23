@@ -1,8 +1,9 @@
 """MoE introspection shared by all methods.
 
-Works for HF decoder-only MoEs whose blocks expose the router as `layers[i].mlp.gate` returning
-logits of shape [B*T, E] (Qwen1.5-MoE / Qwen2-MoE, Qwen3-MoE-style models such as Marco-Nano).
-After PEFT wraps the router with LoRA, `mlp.gate` is the LoRA wrapper, so hooks see LoRA-adapted logits.
+Supported router layouts (the module whose output is the router logits [B*T, E]):
+    layers[i].mlp.gate                       Qwen1.5-MoE / Qwen2-MoE, Qwen3-MoE (Marco-Nano, Marco-Mini), OLMoE
+    layers[i].block_sparse_moe.router.layer  GraniteMoE (Granite-3.x MoE)
+If PEFT wraps a router with LoRA, the hooked module is the LoRA wrapper, so hooks see adapted logits.
 
 Layer indices are 0-based decoder blocks everywhere in this package.
 """
@@ -65,14 +66,29 @@ def router_weight(gate) -> torch.Tensor:
     return base.weight
 
 
+ROUTER_PATHS = (("mlp", "gate"), ("block_sparse_moe", "router", "layer"))
+
+
+def _router_of(layer):
+    for path in ROUTER_PATHS:
+        mod = layer
+        for attr in path:
+            mod = getattr(mod, attr, None)
+            if mod is None:
+                break
+        if mod is not None and (hasattr(mod, "weight") or hasattr(mod, "base_layer")):
+            return mod
+    return None
+
+
 def get_router_gates(model) -> Dict[int, torch.nn.Module]:
     gates = {}
     for li, layer in enumerate(get_decoder_layers(model)):
-        gate = getattr(getattr(layer, "mlp", None), "gate", None)
-        if gate is not None and (hasattr(gate, "weight") or hasattr(gate, "base_layer")):
+        gate = _router_of(layer)
+        if gate is not None:
             gates[li] = gate
     if not gates:
-        raise RuntimeError("no MoE router (`layers[i].mlp.gate`) found in this model")
+        raise RuntimeError(f"no MoE router found (looked for {['.'.join(p) for p in ROUTER_PATHS]})")
     return gates
 
 

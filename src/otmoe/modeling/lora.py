@@ -31,6 +31,19 @@ def is_expert(name: str, include_shared: bool) -> bool:
     return is_routed_expert(name) or (include_shared and is_shared_expert(name))
 
 
+def find_fused_expert_params(model, layers: Sequence[int]) -> List[str]:
+    """Experts stored as one 3-D parameter [E, out, in] (GraniteMoE `input_linear` / `output_linear`): LoRA goes
+    through PEFT `target_parameters`, which gives every expert its own low-rank update."""
+    layer_set, out = set(layers), []
+    for name, module in model.named_modules():
+        m = LAYER_IDX_PATTERN.search("." + name)
+        w = getattr(module, "weight", None)
+        if (m and int(m.group(1)) in layer_set and not isinstance(module, torch.nn.Linear)
+                and isinstance(w, torch.nn.Parameter) and w.dim() == 3):
+            out.append(f"{name}.weight")
+    return out
+
+
 def find_lora_targets(model, layers: Sequence[int], include_shared_expert: bool = False
                       ) -> Tuple[List[str], List[str], List[str]]:
     """-> (attention, expert, router) Linear module names inside the given blocks."""
@@ -66,9 +79,9 @@ def build_rank_pattern(attn, experts, routers, r_attn: int, r_expert: int, r_rou
 
 
 def add_lora_args(parser) -> None:
-    g = parser.add_argument_group("LoRA (middle band)")
+    g = parser.add_argument_group("LoRA")
     g.add_argument("--layers", type=str, default=None,
-                   help="0-indexed blocks that get LoRA = the middle band M, e.g. '8-15'. Default [L/3, 2L/3).")
+                   help="0-indexed blocks that get LoRA, e.g. '8-15' or 'all'. Default [L/3, 2L/3).")
     g.add_argument("--lora_r", type=int, default=16, help="fallback rank")
     g.add_argument("--lora_r_router", type=int, default=4)
     g.add_argument("--lora_r_attn", type=int, default=16)
@@ -86,19 +99,23 @@ def attach_lora(model, args, layers: Sequence[int], resume_dir: str = None):
     from peft import LoraConfig, PeftModel, get_peft_model
 
     attn, experts, routers = find_lora_targets(model, layers, args.include_shared_expert)
+    fused = find_fused_expert_params(model, layers)
     if not getattr(args, "lora_router", True):
         routers = []
     targets = attn + experts + routers
-    if not targets:
-        raise RuntimeError(f"no attention/router/expert Linear found in layers {list(layers)}")
-    logger.info(f"LoRA targets: {len(attn)} attention (r={args.lora_r_attn}), {len(experts)} experts "
-                f"(r={args.lora_r_expert}), {len(routers)} routers (r={args.lora_r_router})")
+    if not targets and not fused:
+        raise RuntimeError(f"no attention/router/expert module found in layers {list(layers)}")
+    logger.info(f"LoRA targets: {len(attn)} attention (r={args.lora_r_attn}), {len(experts)} expert Linear + "
+                f"{len(fused)} fused expert params (r={args.lora_r_expert}), {len(routers)} routers (r={args.lora_r_router})")
     if resume_dir:
         return PeftModel.from_pretrained(model, resume_dir, is_trainable=True)
+    if fused and args.lora_dropout:
+        raise ValueError("LoRA on fused expert parameters (PEFT target_parameters) requires --lora_dropout 0")
+    extra = {"target_parameters": fused} if fused else {}
     config = LoraConfig(
-        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout, bias="none",
-        task_type="CAUSAL_LM", target_modules=targets,
+        r=args.lora_r_expert if fused else args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+        bias="none", task_type="CAUSAL_LM", target_modules=targets,
         rank_pattern=build_rank_pattern(attn, experts, routers, args.lora_r_attn, args.lora_r_expert,
-                                        args.lora_r_router),
+                                        args.lora_r_router), **extra,
     )
     return get_peft_model(model, config)

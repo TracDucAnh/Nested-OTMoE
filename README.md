@@ -3,6 +3,21 @@
 Cross-lingual transfer cho LLM Mixture-of-Experts: thay vì một anchor cố định (tiếng Anh), mỗi ngôn ngữ đích học từ
 một **hỗn hợp anchor** được tìm trong chính không gian routing của mô hình bằng Optimal Transport.
 
+> **Protocol hiện hành: [docs/CLEAN_PROTOCOL.md](docs/CLEAN_PROTOCOL.md)** (align task-free trên tập chung → biểu diễn →
+> fine-tune XTREME tiếng Anh → zero-shot; 6 baseline prior work; bậc thang backbone 3B → 8B → 14–30B).
+> Hướng dẫn chạy: **[docs/SMALL_SCALE.md](docs/SMALL_SCALE.md)** (`scripts/run_plan.py --plan configs/plans/small_granite3b.yaml`).
+>
+> | Stage | Script | Module |
+> |---|---|---|
+> | dữ liệu | `scripts/data/prepare_alignment_set.py`, `scripts/data/prepare_xtreme.py` | `otmoe/align/data.py`, `otmoe/xtreme/languages.py` |
+> | 1. align | `scripts/align.py --method {cpt,midalign,afp,sara,hidden_ot,nested_otmoe,nested_otmoe_en}` | `otmoe/align/objectives.py`, `otmoe/methods/nested_otmoe/` |
+> | 2. biểu diễn | `scripts/eval_represent.py` | `otmoe/represent/` |
+> | 3. XTREME | `scripts/finetune_eval.py [--intervention router_steering\|incline]` | `otmoe/xtreme/`, `otmoe/interventions/` |
+> | 4. zero-shot | `scripts/eval_zeroshot.py` | `otmoe/zeroshot/` |
+> | điều phối | `scripts/run_plan.py`, `scripts/collect_and_analyze.py` | `otmoe/pipeline/` |
+>
+> Phần bên dưới mô tả protocol cũ (task step ⇄ align step), giữ lại để tái lập kết quả trong đồ án.
+
 | Phương pháp | Loại | Anchor | Huấn luyện | Code |
 |---|---|---|---|---|
 | Vanilla | tham chiếu | – | không | `scripts/evaluate.py` |
@@ -71,9 +86,9 @@ python scripts/data/process_data.py      # → data/processed_alignment/{flores,
 
 ## Chạy thí nghiệm
 
-> Chạy trọn Nested-OTMoE (train nhiều GPU → đánh giá → bảng kết quả) bằng một lệnh:
-> `bash scripts/run_nested_otmoe.sh`. Hướng dẫn chi tiết cho người chạy và danh sách kết quả cần gửi lại:
-> [docs/RUN_NESTED_OTMOE.md](docs/RUN_NESTED_OTMOE.md).
+> **Thí nghiệm chính dùng protocol sạch: xem [docs/SMALL_SCALE.md](docs/SMALL_SCALE.md)** (một lệnh `run_plan.py`
+> chạy mọi arm, GPU 80GB). Phần dưới đây là pipeline cũ (`scripts/train.py`, `scripts/run_nested_otmoe.sh`),
+> chỉ giữ để tái lập các kết quả trước protocol sạch.
 
 ```bash
 # 1) Huấn luyện (1 GPU: python ...; nhiều GPU: torchrun --standalone --nproc_per_node=8 ...)

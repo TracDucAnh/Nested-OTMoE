@@ -1,4 +1,4 @@
-from otmoe.modeling.loading import DTYPES, attach_adapter, load_model, load_tokenizer
+from otmoe.modeling.loading import DTYPES, attach_adapter, load_backbone, load_model, load_tokenizer
 from otmoe.modeling.moe import (
     MoEInfo,
     RouterTap,
@@ -20,6 +20,7 @@ __all__ = [
     "RouterTap",
     "StopForward",
     "attach_adapter",
+    "load_backbone",
     "compute_load_balancing_loss",
     "default_middle_band",
     "get_decoder",

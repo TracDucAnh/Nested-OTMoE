@@ -1,0 +1,194 @@
+"""End-to-end smoke test of the clean protocol on tiny random MoE models (CPU, a few minutes).
+
+    pytest -q tests/test_clean_protocol.py
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+
+@pytest.fixture(scope="module")
+def clean(tiny, tmp_path_factory):
+    from fixtures_clean import ALIGN_CONFIG, FT_CONFIG, make_tiny_granite, make_xtreme
+
+    from otmoe.align.data import build_alignment_set, save_alignment_set
+
+    root = tmp_path_factory.mktemp("clean")
+    data = tiny["data"]
+    obj = build_alignment_set(os.path.join(data, "processed_alignment"), ["flores", "ntrex", "ted"],
+                              ["eng_Latn", "deu_Latn", "fra_Latn", "vie_Latn", "zho_Hans"], 6, 42)
+    align_set = str(root / "align_set.json")
+    save_alignment_set(obj, align_set)
+    # Nested-OTMoE probes unlabeled sentences of align_data_dir; config keys unknown to other arms are ignored
+    (root / "align.yaml").write_text(ALIGN_CONFIG + f"align_data_dir: {os.path.join(data, 'processed_alignment')}\n")
+    (root / "ft.yaml").write_text(FT_CONFIG)
+    return {"root": str(root), "model": tiny["model"], "data": data, "align_set": align_set,
+            "xtreme": make_xtreme(str(root)), "granite": make_tiny_granite(str(root / "granite"), tiny["model"]),
+            "align_cfg": str(root / "align.yaml"), "ft_cfg": str(root / "ft.yaml")}
+
+
+def _align(c, method, model, out):
+    import align
+
+    align.main(["--config", c["align_cfg"], "--method", method, "--model_name_or_path", model, "--align_set",
+                c["align_set"], "--output_dir", out, "--device", "cpu"])
+    done = json.load(open(os.path.join(out, "DONE.json")))
+    assert os.path.exists(os.path.join(done["adapter_local"], "adapter_config.json"))
+    return done
+
+
+def test_alignment_set_is_shared_and_deterministic(clean, tiny):
+    from otmoe.align.data import build_alignment_set, load_alignment_set
+
+    a = load_alignment_set(clean["align_set"])
+    b = build_alignment_set(os.path.join(tiny["data"], "processed_alignment"), ["flores", "ntrex", "ted"],
+                            ["eng_Latn", "deu_Latn", "fra_Latn", "vie_Latn", "zho_Hans"], 6, 42)
+    assert a["manifest"]["sha256_16"] == b["manifest"]["sha256_16"]
+    assert all(t != "eng_Latn" for _, t in a["items"])
+
+
+@pytest.mark.parametrize("method", ["cpt", "midalign", "afp", "sara", "hidden_ot", "nested_otmoe", "nested_otmoe_en"])
+def test_every_alignment_arm_runs(clean, method):
+    _align(clean, method, clean["model"], os.path.join(clean["root"], "align", method))
+
+
+def test_granite_fused_experts_align_and_finetune(clean):
+    import finetune_eval
+
+    from otmoe.modeling import load_backbone
+
+    out = os.path.join(clean["root"], "granite_align")
+    done = _align(clean, "midalign", clean["granite"], out)
+    # merged backbone differs from the base model (the adapter touched attention + fused experts)
+    import torch
+
+    base = load_backbone(clean["granite"], None, "float32")
+    merged = load_backbone(clean["granite"], done["adapter_local"], "float32")
+    diff = max((p1 - p2).abs().max().item() for (n1, p1), (n2, p2) in
+               zip(base.named_parameters(), merged.named_parameters()) if "input_linear" in n1)
+    assert diff > 0
+    del base, merged
+    torch.manual_seed(0)
+    ft = os.path.join(clean["root"], "granite_ft")
+    finetune_eval.main(["--task", "xnli", "--model", clean["granite"], "--init_adapter", done["adapter_local"],
+                        "--config", clean["ft_cfg"], "--data_dir", clean["xtreme"], "--out_dir", ft,
+                        "--dtype", "float32", "--align_set", clean["align_set"]])
+    res = json.load(open(os.path.join(ft, "results.json")))
+    assert set(res["tests"]["xnli"]) == {"en", "de", "fr", "vi", "zh"}
+
+
+def test_full_plan_on_cpu(clean):
+    """run_plan.py: align -> represent / zero-shot / fine-tune -> select -> interventions -> collect."""
+    run = os.path.join(clean["root"], "run")
+    x = clean["xtreme"]
+    zs = ["--xtreme_dir", x, "--mmmlu_dir", os.path.join(clean["root"], "mmmlu"),
+          "--mmlu_en", os.path.join(clean["root"], "mmlu_en.json"), "--dtype", "float32", "--batch_size", "4"]
+    plan = {"tag": "tiny", "model": clean["model"], "run_dir": run, "seeds": [42], "gpus": [0], "slots_per_gpu": 4,
+            "align_gpus": 1, "align_global_batch": 4, "align_config": clean["align_cfg"],
+            "finetune_config": clean["ft_cfg"], "align_set": clean["align_set"], "hub": {"namespace": None},
+            "arms": {"trained": ["midalign", "nested_otmoe"], "inference": ["router_steering", "incline"]},
+            "tasks": ["xnli", "udpos", "squad"],
+            "extra": {"align": ["--device", "cpu"],
+                      "finetune": ["--data_dir", x, "--dtype", "float32"],
+                      "represent": ["--data_dir", x, "--dtype", "float32", "--viz_langs", "de", "fr", "zh",
+                                    "--viz_n", "10"],
+                      "diagnose": ["--dtype", "float32", "--n_per_lang", "4", "--sample_langs", "vi", "zh"],
+                      "zeroshot": zs}}
+    path = os.path.join(clean["root"], "plan.yaml")
+    with open(path, "w") as f:
+        yaml.safe_dump(plan, f)
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
+    dry = subprocess.run([sys.executable, "scripts/run_plan.py", "--plan", path, "--no_hub", "--dry_run"],
+                         cwd=ROOT, env=env, capture_output=True, text=True)
+    assert dry.returncode == 0, dry.stderr
+    assert "ftint/incline/xnli/s42" in dry.stdout and "ftint/incline/udpos/s42" not in dry.stdout
+    r = subprocess.run([sys.executable, "scripts/run_plan.py", "--plan", path, "--no_hub", "--max_retries", "0"],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=1800)
+    logs = os.path.join(run, "logs")
+    if r.returncode != 0:
+        tails = ""
+        for name in sorted(os.listdir(logs)):
+            txt = open(os.path.join(logs, name)).read()
+            if "Traceback" in txt:
+                tails += f"\n===== {name}\n" + txt[-3000:]
+        pytest.fail(r.stdout[-3000:] + r.stderr[-3000:] + tails)
+    an = os.path.join(run, "analysis")
+    summary = json.load(open(os.path.join(an, "tables", "summary.json")))
+    assert summary["xtreme"]["nested_otmoe"]["xnli"][0] is not None
+    assert summary["xtreme"]["incline"]["xnli"][0] is not None
+    assert summary["xtreme"]["incline"]["udpos"][0] is None            # not applicable (last-token method)
+    assert summary["zeroshot"]["router_steering"]["xcopa"][0] is not None
+    assert summary["representation"]["midalign"]["tatoeba"][0] is not None
+    assert "xnli" in summary["significance"]
+    for f in ("README.md", "tables/report.md", "tables/tables.tex", "tables/results_tidy.csv",
+              "figures/main/xtreme_by_dataset.png", "figures/main/gain_by_language_xnli.png",
+              "figures/representation/tsne_de-fr-zh.png", "figures/representation/alignment_uniformity.png",
+              "figures/representation/routing_divergence_by_layer.png",
+              "figures/training/align_curves_nested_otmoe.png", "figures/training/finetune_dev_curves.png",
+              "figures/nested_otmoe/macro_anchor_weights.png", "figures/nested_otmoe/sample_ot_plan_zh.png",
+              "figures/nested_otmoe/micro_ot_per_language.png"):
+        assert os.path.exists(os.path.join(an, f)), f
+    assert os.path.exists(os.path.join(run, "analysis_represent", "figures", "representation",
+                                       "tsne_de-fr-zh.png"))   # stage-2 analysis (pushed early when Hub is on)
+    assert "geometry" in summary and "nested_otmoe" in summary["geometry"]
+
+
+def test_batch_knobs_and_sticky_oom(monkeypatch):
+    """80 GB batch settings: length grouping, batch_scale (memory only), OOM halving kept for the whole run."""
+    import random
+
+    import torch
+
+    import finetune_eval
+    from otmoe.pipeline import build_jobs, load_plan
+    from otmoe.xtreme import finetune as ft
+
+    # length grouping: every index once per epoch, batches of bs, far less padding than random batches
+    lengths = [random.Random(i).randint(5, 200) for i in range(1000)]
+    batches = ft.length_grouped_batches(lengths, 64, random.Random(0))
+    assert sorted(i for b in batches for i in b) == list(range(1000)) and len(batches) == 16
+    pad = lambda bs: sum(max(lengths[i] for i in b) * len(b) - sum(lengths[i] for i in b) for b in bs)  # noqa: E731
+    assert pad(batches) < 0.2 * pad(ft.length_grouped_batches(lengths, 64, random.Random(0), group=False))
+
+    # batch_scale changes micro / eval batches only, never the effective batch
+    cfg = finetune_eval.scale_batches({"batch_size": 64, "micro_batch_size": 64, "eval_batch_size": 256}, 0.5)
+    assert cfg == {"batch_size": 64, "micro_batch_size": 32, "eval_batch_size": 128}
+    assert finetune_eval.scale_batches({"batch_size": 64, "micro_batch_size": 64}, 2.0)["micro_batch_size"] == 64
+
+    # sticky OOM: a micro-batch > 4 "OOMs"; after the first step every step runs at 4 without failing again
+    model = torch.nn.Module()
+    model.w = torch.nn.Parameter(torch.zeros(1))
+    model.head = torch.nn.Linear(1, 1)
+    model.trainable_state = lambda: {}
+    model.load_trainable_state = lambda s: None
+    calls = []
+
+    def fake_loss(m, chunk, pad_id, device):
+        calls.append(len(chunk))
+        if len(chunk) > 4:
+            raise RuntimeError("CUDA out of memory (simulated)")
+        loss = (model.w * 0 + model.head.weight.sum() * 0).sum() + 1.0
+        return loss, {"loss": loss.detach()}
+
+    monkeypatch.setattr(ft, "_loss", fake_loss)
+    feats = [{"input_ids": [1] * (1 + i % 7)} for i in range(64)]
+    log = ft.train(model, feats, lambda: 1.0, {"batch_size": 16, "micro_batch_size": 16, "epochs": 1, "lr": 0.1},
+                   0, "cpu", 0)
+    assert log["micro_batch_size_final"] == 4
+    assert calls.count(16) == 1 and calls.count(8) == 1 and calls.count(4) == 16   # 1 OOM + 1 OOM, then 4 x 4 steps
+
+    # plans pass batch_scale to fine-tuning and scaled batch sizes to the evaluation jobs
+    plan = load_plan(os.path.join(ROOT, "configs", "plans", "large_qwen15moe.yaml"))
+    jobs = build_jobs(plan, use_hub=False)
+    ftc = jobs["ft/none/xnli/s42"].build()
+    assert ftc[ftc.index("--batch_scale") + 1] == "0.5"
+    zsc = jobs["zeroshot/none/s42"].build()
+    assert zsc[zsc.index("--batch_size") + 1] == "16"

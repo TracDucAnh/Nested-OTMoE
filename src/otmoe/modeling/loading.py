@@ -66,3 +66,17 @@ def attach_adapter(model, adapter: str, revision: Optional[str] = None, merge: b
     if merge:
         model = model.merge_and_unload()
     return model
+
+
+def load_backbone(name_or_path: str, init_adapter: Optional[str] = None, dtype: str = "bfloat16",
+                  device: Optional[torch.device] = None, device_map: Optional[str] = None,
+                  attn_implementation: Optional[str] = "sdpa", revision: Optional[str] = None,
+                  env_file: str = ".env", hf_token: Optional[str] = None):
+    """Backbone for the downstream stages: the base model, with an alignment adapter (local dir or Hub repo)
+    merged into its weights when `init_adapter` is given. The result is a plain causal LM."""
+    model = load_model(name_or_path, dtype, device=device, device_map=device_map,
+                       attn_implementation=attn_implementation)
+    if init_adapter:
+        model = attach_adapter(model, init_adapter, revision=revision, merge=True, env_file=env_file,
+                               hf_token=hf_token)
+    return model

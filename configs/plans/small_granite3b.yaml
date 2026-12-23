@@ -1,0 +1,32 @@
+# Small-scale plan (docs/SMALL_SCALE.md): ~3B multilingual MoE, all arms, all XTREME tasks, seed 42 first.
+tag: granite3b
+model: ibm-granite/granite-3.1-3b-a800m-base   # 3.3B total / 0.8B active, 32 layers, 40 experts top-8, 12 languages
+middle_band: null              # null = [L/3, 2L/3) for routing-level arms (Router Steering, SARA, Nested OT band)
+seeds: [42]                    # add 43, 44 for the final table (mean +- std)
+run_dir: runs/small_granite3b
+
+gpus: null                     # null = every visible GPU, or e.g. [0, 1, 2, 3]
+slots_per_gpu: 2               # 80 GB: two fine-tuning / evaluation jobs of a 3B model share one GPU
+align_gpus: 1                  # GPUs per alignment job (global batch stays align_global_batch)
+align_global_batch: 64
+batch_scale: 1.0               # memory knob for 80 GB GPUs: x micro/eval batch sizes (finetune.yaml, EVAL_BATCH);
+                               # the batch sizes of the configs are calibrated for this backbone
+
+hub:
+  namespace: CHANGE_ME        # your HF user or org; aligned adapters -> <namespace>/otmoe-granite3b-<arm>-s<seed>
+  private: true
+  results_repo: null           # null = <namespace>/otmoe-results (dataset repo, results + figures only)
+
+align_config: configs/protocol/align.yaml
+finetune_config: configs/protocol/finetune.yaml
+align_set: data/alignment_set/xtreme40.json
+
+arms:
+  # 'none' (no alignment) is always included as the reference arm
+  trained: [cpt, midalign, afp, sara, hidden_ot, nested_otmoe, nested_otmoe_en]
+  inference: [router_steering, incline]
+
+tasks: [xnli, pawsx, udpos, panx, squad, tydiqa]
+zeroshot_benchmarks: [xcopa, xstorycloze, mmmlu, mmlu_en]
+
+extra: {}                      # extra CLI flags per stage, e.g. {finetune: ["--max_eval_examples", "200"]}

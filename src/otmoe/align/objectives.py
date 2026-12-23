@@ -1,0 +1,313 @@
+"""Alignment objectives of the clean protocol (stage 1).
+
+All arms share `SharedSetObjective`: same alignment items in the same order (same seed), same items per step,
+same OOM-safe gradient accumulation, and the same load-balancing term (coefficient --lambda_lb, computed on the
+router logits of every MoE layer for the forward pass that contains the target-language sentence). Each subclass
+only implements the loss of its paper. Faithfulness notes and deliberate deviations are in docs/CLEAN_PROTOCOL.md.
+"""
+
+import argparse
+import contextlib
+import hashlib
+from typing import Dict, List, Sequence, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from otmoe.align.data import ENGLISH, load_alignment_set
+from otmoe.data.sampler import BalancedStreamPlan
+from otmoe.methods.nested_otmoe.ot import entropic_ot, uniform_marginals
+from otmoe.modeling.moe import RouterTap, compute_load_balancing_loss, default_middle_band
+from otmoe.training.objective import AlignObjective, TrainContext, accumulate_with_oom_retry
+from otmoe.utils.common import get_logger, parse_layers
+from otmoe.xtreme.languages import FLORES_TO_ISO, LANG_NAMES
+
+logger = get_logger(__name__)
+
+PLAN_STREAM_TAG = 7  # identical item order for every arm
+
+
+def _add(parser: argparse.ArgumentParser, *names, **kw) -> None:
+    """add_argument unless an earlier group (e.g. the Nested-OTMoE one) already defines the option."""
+    if any(n in parser._option_string_actions for n in names):
+        return
+    parser.add_argument(*names, **kw)
+
+
+def add_common_align_args(parser: argparse.ArgumentParser) -> None:
+    _add(parser, "--align_set", required=True, help="shared alignment set (scripts/data/prepare_alignment_set.py)")
+    _add(parser, "--middle_band", default=None, help="0-indexed middle band M (routing-level methods); default [L/3, 2L/3)")
+    _add(parser, "--align_batch_size", type=int, default=64, help="alignment items per rank per step")
+    _add(parser, "--align_micro_batch_size", type=int, default=32)
+    _add(parser, "--align_min_micro_batch_size", type=int, default=1)
+    _add(parser, "--align_max_length", type=int, default=128)
+    _add(parser, "--lambda_lb", type=float, default=None, help="load-balancing weight (default --lb_loss_coef)")
+    g = parser.add_argument_group("baseline hyper-parameters (paper defaults)")
+    g.add_argument("--midalign_layer", type=int, default=None, help="0-indexed block (default: middle layer)")
+    g.add_argument("--midalign_temperature", type=float, default=1.5)
+    g.add_argument("--afp_layer", type=int, default=0, help="block after the embeddings (paper: first layer)")
+    g.add_argument("--afp_temperature", type=float, default=0.05)
+    g.add_argument("--afp_alpha", type=float, default=1.5, help="weight of cross-lingual instruction following")
+    g.add_argument("--sara_lambda_js", type=float, default=1.5, help="SARA Sec. 4.3")
+    g.add_argument("--hidden_ot_layer", type=int, default=None, help="0-indexed block (default: middle layer)")
+    g.add_argument("--hidden_ot_eps", type=float, default=0.05)
+    g.add_argument("--hidden_ot_iters", type=int, default=50)
+    g.add_argument("--hidden_ot_keep", type=float, default=1.0, help="weight of the English-preservation term")
+
+
+def _text_id(text: str) -> int:
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8"), digest_size=7).digest(), "big")
+
+
+class SharedSetObjective(AlignObjective):
+    METRICS: Tuple[str, ...] = ()
+
+    def setup(self, ctx: TrainContext) -> None:
+        a = ctx.args
+        self.ctx, self.args, self.info = ctx, a, ctx.dist
+        self.params = [p for p in ctx.model.parameters() if p.requires_grad]
+        data = load_alignment_set(a.align_set)
+        self.records, self.items = data["records"], data["items"]
+        self.set_languages = data["manifest"]["languages"]
+        L = ctx.moe.num_layers
+        self.band = [l for l in (parse_layers(a.middle_band, L) or default_middle_band(L)) if l in ctx.gates]
+        self.moe_layers = sorted(ctx.gates)
+        self.mid_layer = (L - 1) // 2
+        self.lambda_lb = a.lb_loss_coef if a.lambda_lb is None else a.lambda_lb
+        self.plan = BalancedStreamPlan(len(self.items), ctx.dist.world_size, ctx.dist.rank, a.seed,
+                                       a.align_batch_size, None, stream_tag=PLAN_STREAM_TAG)
+        self.setup_method()
+        logger.info(f"{self.name}: {len(self.items)} items, band M={self.band}, lambda_lb={self.lambda_lb}")
+
+    def setup_method(self) -> None:
+        pass
+
+    def natural_steps_per_epoch(self) -> int:
+        return self.plan.natural_steps_per_epoch()
+
+    def start_epoch(self, epoch: int, n_steps: int) -> None:
+        self.batches = self.plan.epoch_batches(epoch, n_steps)
+
+    def step(self, k: int) -> Dict[str, float]:
+        items = [(self.records[self.items[i][0]], self.items[i][1]) for i in self.batches[k].tolist()]
+        m = accumulate_with_oom_retry(items, self.args.align_micro_batch_size, self.params, self.loss,
+                                      self.METRICS, self.args.align_min_micro_batch_size)
+        if 0 < m["micro_batch_size"] < min(self.args.align_micro_batch_size, len(items)):
+            # an OOM happened: keep the smaller micro-batch instead of failing again on every step
+            self.args.align_micro_batch_size = int(m["micro_batch_size"])
+            logger.warning(f"{self.name}: micro-batch lowered to {self.args.align_micro_batch_size} for the rest of the run")
+        return m
+
+    def loss(self, items: Sequence[Tuple[dict, str]]):
+        raise NotImplementedError
+
+    # ---------------------------------------------------------------------------------- helpers
+    def encode(self, texts: List[str], max_length: int = None):
+        enc = self.ctx.tokenizer(list(texts), return_tensors="pt", padding=True, truncation=True,
+                                 max_length=max_length or self.args.align_max_length)
+        return enc["input_ids"].to(self.info.device), enc["attention_mask"].to(self.info.device)
+
+    def forward(self, ids, mask, tap_layers=(), hidden_states=False):
+        with RouterTap(self.ctx.gates, tap_layers) as tap:
+            out = self.ctx.decoder(input_ids=ids, attention_mask=mask, use_cache=False,
+                                   output_hidden_states=hidden_states)
+        return out, tap
+
+    @contextlib.contextmanager
+    def reference(self):
+        """The frozen model of this stage (alignment adapters disabled), without gradient."""
+        model = self.ctx.model
+        was_training = model.training
+        model.eval()
+        try:
+            with torch.no_grad(), model.disable_adapter():
+                yield
+        finally:
+            model.train(was_training)
+
+    def lm_loss(self, hidden, ids, mask, label_mask=None):
+        tmask = (mask[:, 1:] * mask[:, :-1]).bool()
+        if label_mask is not None:
+            tmask = tmask & label_mask[:, 1:].bool()
+        if not tmask.any():
+            return torch.zeros((), device=self.info.device)
+        logits = self.ctx.lm_head(hidden[:, :-1][tmask]).float()
+        return F.cross_entropy(logits, ids[:, 1:][tmask].to(logits.device))
+
+    def lb_loss(self, tap, mask):
+        if not self.lambda_lb:
+            return torch.zeros((), device=self.info.device)
+        return compute_load_balancing_loss([tap.logits[l] for l in self.moe_layers], mask,
+                                           self.ctx.moe.num_experts, self.ctx.moe.top_k).to(self.info.device)
+
+    @staticmethod
+    def mean_pool(h, mask):
+        m = mask.unsqueeze(-1).to(h.dtype)
+        return (h * m).sum(1) / m.sum(1).clamp(min=1.0)
+
+    def info_nce(self, query, key, q_texts, k_texts, temperature):
+        """One-way InfoNCE (query i vs every key of the micro-batch); in-batch 'negatives' that share the query
+        or the key sentence with the positive are masked (the shared set reuses records across targets)."""
+        q, k = F.normalize(query.float(), dim=-1), F.normalize(key.float(), dim=-1)
+        sim = q @ k.t() / temperature
+        n = sim.shape[0]
+        dev = sim.device
+        qi = torch.tensor([_text_id(t) for t in q_texts], device=dev)
+        ki = torch.tensor([_text_id(t) for t in k_texts], device=dev)
+        dup = (qi[:, None] == qi[None, :]) | (ki[:, None] == ki[None, :])
+        dup[torch.arange(n, device=dev), torch.arange(n, device=dev)] = False
+        sim = sim.masked_fill(dup, float("-inf"))
+        return F.cross_entropy(sim, torch.arange(n, device=dev))
+
+
+# ------------------------------------------------------------------------------------------------ arms
+class CPTObjective(SharedSetObjective):
+    """Reference arm: causal LM on the same target-language sentences (no alignment term)."""
+    name = "cpt"
+    METRICS = ("lm_loss", "lb_loss")
+
+    def loss(self, items):
+        ids, mask = self.encode([rec[t] for rec, t in items])
+        out, tap = self.forward(ids, mask, self.moe_layers)
+        lm, lb = self.lm_loss(out.last_hidden_state, ids, mask), self.lb_loss(tap, mask)
+        return lm + self.lambda_lb * lb, {"lm_loss": lm.detach(), "lb_loss": lb.detach()}
+
+
+class _PairContrastive(SharedSetObjective):
+    """Shared code of the two contrastive baselines: one forward over [English; target] sentences."""
+    METRICS = ("align_loss", "lb_loss")
+    layer: int = 0
+    temperature: float = 1.0
+
+    def contrastive(self, items):
+        en, xs = [rec[ENGLISH] for rec, _ in items], [rec[t] for rec, t in items]
+        n = len(items)
+        ids, mask = self.encode(en + xs)
+        out, tap = self.forward(ids, mask, self.moe_layers, hidden_states=True)
+        pooled = self.mean_pool(out.hidden_states[self.layer + 1], mask)   # hidden_states[i+1] = block i output
+        loss = self.info_nce(pooled[:n], pooled[n:], en, xs, self.temperature)
+        tmask = mask.clone()
+        tmask[:n] = 0                                                       # LB on the target sentences
+        return loss, self.lb_loss(tap, tmask)
+
+
+class MidAlignObjective(_PairContrastive):
+    """Liu & Niehues (ACL 2025): InfoNCE between mean-pooled middle-layer states of English and target."""
+    name = "midalign"
+
+    def setup_method(self):
+        a = self.args
+        self.layer = self.mid_layer if a.midalign_layer is None else a.midalign_layer
+        self.temperature = a.midalign_temperature
+
+    def loss(self, items):
+        loss, lb = self.contrastive(items)
+        return loss + self.lambda_lb * lb, {"align_loss": loss.detach(), "lb_loss": lb.detach()}
+
+
+class AFPObjective(_PairContrastive):
+    """Li et al. (NAACL 2024): L_MCL (InfoNCE on the first layer after the embeddings, cosine, tau=0.05)
+    + alpha * L_CIF (English input + "Answer in <target language>:", loss on the target sentence only)."""
+    name = "afp"
+    METRICS = ("align_loss", "cif_loss", "lb_loss")
+
+    def setup_method(self):
+        self.layer, self.temperature = self.args.afp_layer, self.args.afp_temperature
+
+    def loss(self, items):
+        mcl, lb = self.contrastive(items)
+        tok = self.ctx.tokenizer
+        prompts, full = [], []
+        for rec, t in items:
+            name = LANG_NAMES.get(FLORES_TO_ISO.get(t, ""), t)
+            prompts.append(f"{rec[ENGLISH]}\nAnswer in {name}:")
+            full.append(f"{prompts[-1]} {rec[t]}{tok.eos_token or ''}")
+        ids, mask = self.encode(full, max_length=2 * self.args.align_max_length)
+        p_len = [len(tok(p, add_special_tokens=False)["input_ids"]) for p in prompts]
+        label = torch.zeros_like(mask)
+        for i, pl in enumerate(p_len):
+            label[i, pl:] = 1
+        out, _ = self.forward(ids, mask)
+        cif = self.lm_loss(out.last_hidden_state, ids, mask, label * mask)
+        total = mcl + self.args.afp_alpha * cif + self.lambda_lb * lb
+        return total, {"align_loss": mcl.detach(), "cif_loss": cif.detach(), "lb_loss": lb.detach()}
+
+
+class SARAObjective(SharedSetObjective):
+    """Dong et al. (Findings ACL 2026): L = CE + lambda_LB L_LB + lambda_JS L_JS, where L_JS is the JS divergence
+    between the English routing prior (dense softmax, token-averaged with the padding mask, computed by the frozen
+    model = 'offline') and the target-language routing profile, averaged over the middle layers."""
+    name = "sara"
+    METRICS = ("lm_loss", "js_loss", "lb_loss")
+
+    @staticmethod
+    def profile(tap, layers, mask):
+        B, T = mask.shape
+        m = mask.unsqueeze(-1).float()
+        out = {}
+        for l in layers:
+            p = F.softmax(tap.logits[l].float(), dim=-1).view(B, T, -1)
+            out[l] = (p * m).sum(1) / m.sum(1).clamp(min=1.0)
+        return out
+
+    def loss(self, items):
+        en_ids, en_mask = self.encode([rec[ENGLISH] for rec, _ in items])
+        with self.reference():
+            _, en_tap = self.forward(en_ids, en_mask, self.band)
+            prior = self.profile(en_tap, self.band, en_mask)
+        ids, mask = self.encode([rec[t] for rec, t in items])
+        out, tap = self.forward(ids, mask, self.moe_layers)
+        q = self.profile(tap, self.band, mask)
+        js = 0.0
+        for l in self.band:
+            p, ql = prior[l].clamp_min(1e-12), q[l].clamp_min(1e-12)
+            m = 0.5 * (p + ql)
+            js = js + 0.5 * (p * (p / m).log()).sum(-1) + 0.5 * (ql * (ql / m).log()).sum(-1)
+        js = (js / len(self.band)).mean()
+        lm, lb = self.lm_loss(out.last_hidden_state, ids, mask), self.lb_loss(tap, mask)
+        total = lm + self.lambda_lb * lb + self.args.sara_lambda_js * js
+        return total, {"lm_loss": lm.detach(), "js_loss": js.detach(), "lb_loss": lb.detach()}
+
+
+class HiddenOTObjective(SharedSetObjective):
+    """Dinh et al. (EMNLP 2026): entropic OT (Sinkhorn) between the token hidden states of the target sentence and
+    of its English translation at a middle layer (cost 1 - cos, uniform marginals; the plan is solved without
+    gradient and the loss is <plan, cost>), plus an English-preservation term (MSE between the English states
+    and those of the frozen model). Run here as a stage BEFORE fine-tuning; the paper fine-tunes first."""
+    name = "hidden_ot"
+    METRICS = ("ot_loss", "keep_loss", "lb_loss")
+
+    def setup_method(self):
+        self.layer = self.mid_layer if self.args.hidden_ot_layer is None else self.args.hidden_ot_layer
+
+    def loss(self, items):
+        a = self.args
+        en_ids, en_mask = self.encode([rec[ENGLISH] for rec, _ in items])
+        with self.reference():
+            en_ref = self.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states[self.layer + 1].float()
+        en_out, _ = self.forward(en_ids, en_mask, hidden_states=True)
+        h_en = en_out.hidden_states[self.layer + 1].float()
+        ids, mask = self.encode([rec[t] for rec, t in items])
+        out, tap = self.forward(ids, mask, self.moe_layers, hidden_states=True)
+        h_x = out.hidden_states[self.layer + 1].float()
+        cost = 1.0 - F.normalize(h_x, dim=-1) @ F.normalize(h_en, dim=-1).transpose(1, 2)    # [B, Tx, Ten]
+        with torch.no_grad():
+            plan, _ = entropic_ot(cost.detach(), uniform_marginals(mask), uniform_marginals(en_mask),
+                                  a.hidden_ot_eps, a.hidden_ot_iters)
+        ot = (plan * cost).sum(dim=(-2, -1)).mean()
+        m = en_mask.unsqueeze(-1).float()
+        keep = (((h_en - en_ref) ** 2) * m).sum() / (m.sum() * h_en.shape[-1]).clamp(min=1.0)
+        lb = self.lb_loss(tap, mask)
+        total = ot + a.hidden_ot_keep * keep + self.lambda_lb * lb
+        return total, {"ot_loss": ot.detach(), "keep_loss": keep.detach(), "lb_loss": lb.detach()}
+
+
+def build_align_objective(method: str):
+    if method in ("nested_otmoe", "nested_otmoe_en"):
+        from otmoe.methods.nested_otmoe import NestedOTMoEObjective
+
+        obj = NestedOTMoEObjective()
+        obj.name = method
+        return obj
+    return {"cpt": CPTObjective, "midalign": MidAlignObjective, "afp": AFPObjective, "sara": SARAObjective,
+            "hidden_ot": HiddenOTObjective}[method]()

@@ -1,0 +1,33 @@
+# Large-scale plan (docs/CLEAN_PROTOCOL.md §7): 14-17B MoE on 80 GB GPUs, after the 8B results.
+tag: qwen15moe
+model: Qwen/Qwen1.5-MoE-A2.7B   # 14.3B (28.6 GB bf16); alternative ATH-MaaS/Marco-Mini-Base (17B, 34 GB)
+                               # Qwen3-30B-A3B (61 GB bf16) does NOT fit one 80 GB GPU with LoRA on every expert:
+                               # align_gpus replicates the model (DDP), it does not shard it.
+middle_band: null              # null = [L/3, 2L/3) for routing-level arms (Router Steering, SARA, Nested OT band)
+seeds: [42]                    # add 43, 44 for the final table (mean +- std)
+run_dir: runs/large_qwen15moe
+
+gpus: null                     # null = every visible GPU, or e.g. [0, 1, 2, 3]
+slots_per_gpu: 1               # one job per 80 GB GPU
+align_gpus: 1                  # one 80 GB GPU per alignment job; 2 halves its wall-clock (global batch unchanged)
+align_global_batch: 64
+batch_scale: 0.5               # 80 GB: 28.6 GB of bf16 weights -> half micro/eval batches (0.25 for a 17B backbone)
+
+hub:
+  namespace: CHANGE_ME         # your HF user or org; aligned adapters -> <namespace>/otmoe-qwen15moe-<arm>-s<seed>
+  private: true
+  results_repo: null           # null = <namespace>/otmoe-results (dataset repo, results + figures only)
+
+align_config: configs/protocol/align.yaml
+finetune_config: configs/protocol/finetune.yaml
+align_set: data/alignment_set/xtreme40.json
+
+arms:
+  # 'none' (no alignment) is always included as the reference arm
+  trained: [cpt, midalign, afp, sara, hidden_ot, nested_otmoe, nested_otmoe_en]
+  inference: [router_steering, incline]
+
+tasks: [xnli, pawsx, udpos, panx, squad, tydiqa]
+zeroshot_benchmarks: [xcopa, xstorycloze, mmmlu, mmlu_en]
+
+extra: {}                      # extra CLI flags per stage, e.g. {finetune: ["--max_eval_examples", "200"]}

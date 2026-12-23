@@ -26,6 +26,9 @@ LANG_ALIASES = {
     "jpn_Kana": "jpn_Jpan",
     "fas_Arab": "pes_Arab",
     "zho_Hani": "zho_Hans",
+    "msa_Latn": "zsm_Latn",
+    "zlm_Latn": "zsm_Latn",
+    "fil_Latn": "tgl_Latn",
 }
 
 
