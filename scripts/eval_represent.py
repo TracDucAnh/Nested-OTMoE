@@ -2,7 +2,7 @@
 """Protocol stage 2: representation quality of an (aligned) backbone, before any fine-tuning.
 
     python scripts/eval_represent.py --model ibm-granite/granite-3.1-3b-a800m-base \
-        --init_adapter <ns>/otmoe-granite3b-midalign-s42 --out_dir runs/small/represent/midalign/s42
+        --init_adapter <ns>/otmoe-granite3b-afp-s42 --out_dir runs/small/represent/afp/s42
 
 Writes results.json:
     retrieval.{tatoeba,bucc}.<lang> = {x2en, en2x, mean (primary layer), per_layer_mean: [...]}

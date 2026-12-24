@@ -17,7 +17,8 @@ import torch.nn.functional as F
 from otmoe.align.data import ENGLISH, load_alignment_set
 from otmoe.data.sampler import BalancedStreamPlan
 from otmoe.methods.nested_otmoe.ot import entropic_ot, uniform_marginals
-from otmoe.modeling.moe import RouterTap, compute_load_balancing_loss, default_middle_band
+from otmoe.modeling.moe import (RouterTap, compute_load_balancing_loss, default_middle_band,
+                                get_decoder_layers, run_until)
 from otmoe.training.objective import AlignObjective, TrainContext, accumulate_with_oom_retry
 from otmoe.utils.common import get_logger, parse_layers
 from otmoe.xtreme.languages import FLORES_TO_ISO, LANG_NAMES
@@ -43,8 +44,6 @@ def add_common_align_args(parser: argparse.ArgumentParser) -> None:
     _add(parser, "--align_max_length", type=int, default=128)
     _add(parser, "--lambda_lb", type=float, default=None, help="load-balancing weight (default --lb_loss_coef)")
     g = parser.add_argument_group("baseline hyper-parameters (paper defaults)")
-    g.add_argument("--midalign_layer", type=int, default=None, help="0-indexed block (default: middle layer)")
-    g.add_argument("--midalign_temperature", type=float, default=1.5)
     g.add_argument("--afp_layer", type=int, default=0, help="block after the embeddings (paper: first layer)")
     g.add_argument("--afp_temperature", type=float, default=0.05)
     g.add_argument("--afp_alpha", type=float, default=1.5, help="weight of cross-lingual instruction following")
@@ -53,6 +52,11 @@ def add_common_align_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--hidden_ot_eps", type=float, default=0.05)
     g.add_argument("--hidden_ot_iters", type=int, default=50)
     g.add_argument("--hidden_ot_keep", type=float, default=1.0, help="weight of the English-preservation term")
+    g.add_argument("--router_align_layers", default=None,
+                   help="0-indexed MoE layers of the routing KL (default: the released Marco-Nano range 6-18 of 28 "
+                        "layers, scaled to the backbone's depth)")
+    g.add_argument("--router_align_alpha", type=float, default=0.1,
+                   help="released Marco-Nano setting (-a 0.1); the KL weight is 200 * alpha as in their trainer")
 
 
 def _text_id(text: str) -> int:
@@ -117,6 +121,14 @@ class SharedSetObjective(AlignObjective):
         enc = self.ctx.tokenizer(list(texts), return_tensors="pt", padding=True, truncation=True,
                                  max_length=max_length or self.args.align_max_length)
         return enc["input_ids"].to(self.info.device), enc["attention_mask"].to(self.info.device)
+
+    def hidden_at(self, ids, mask, layer: int):
+        """= forward(..., hidden_states=True).hidden_states[layer + 1] (output of block `layer`), without running the
+        blocks above it: same values and gradients, a fraction of the compute when `layer` is low."""
+        if layer >= self.ctx.moe.num_layers - 1:            # the last entry of hidden_states is after the final norm
+            return self.forward(ids, mask, hidden_states=True)[0].hidden_states[layer + 1]
+        return run_until(self.ctx.decoder, get_decoder_layers(self.ctx.model)[layer],
+                         input_ids=ids, attention_mask=mask, use_cache=False)
 
     def forward(self, ids, mask, tap_layers=(), hidden_states=False):
         with RouterTap(self.ctx.gates, tap_layers) as tap:
@@ -185,35 +197,26 @@ class CPTObjective(SharedSetObjective):
 
 
 class _PairContrastive(SharedSetObjective):
-    """Shared code of the two contrastive baselines: one forward over [English; target] sentences."""
+    """Contrastive term (AFP's L_MCL): InfoNCE between mean-pooled states of block `layer` of the English and the
+    target sentences; LB on the routing of the target sentences.
+
+    The target sentences need a full forward (the LB term uses every MoE layer). The English sentences only enter
+    the loss through block `layer`, so their forward stops there (AFP: block 0 -> ~1/L of a full forward + backward).
+    Same loss and gradients as one full forward over [English; target]
+    (tests/test_align_speed.py), much less compute."""
     METRICS = ("align_loss", "lb_loss")
     layer: int = 0
     temperature: float = 1.0
 
     def contrastive(self, items):
         en, xs = [rec[ENGLISH] for rec, _ in items], [rec[t] for rec, t in items]
-        n = len(items)
-        ids, mask = self.encode(en + xs)
-        out, tap = self.forward(ids, mask, self.moe_layers, hidden_states=True)
-        pooled = self.mean_pool(out.hidden_states[self.layer + 1], mask)   # hidden_states[i+1] = block i output
-        loss = self.info_nce(pooled[:n], pooled[n:], en, xs, self.temperature)
-        tmask = mask.clone()
-        tmask[:n] = 0                                                       # LB on the target sentences
-        return loss, self.lb_loss(tap, tmask)
-
-
-class MidAlignObjective(_PairContrastive):
-    """Liu & Niehues (ACL 2025): InfoNCE between mean-pooled middle-layer states of English and target."""
-    name = "midalign"
-
-    def setup_method(self):
-        a = self.args
-        self.layer = self.mid_layer if a.midalign_layer is None else a.midalign_layer
-        self.temperature = a.midalign_temperature
-
-    def loss(self, items):
-        loss, lb = self.contrastive(items)
-        return loss + self.lambda_lb * lb, {"align_loss": loss.detach(), "lb_loss": lb.detach()}
+        x_ids, x_mask = self.encode(xs)
+        out, tap = self.forward(x_ids, x_mask, self.moe_layers, hidden_states=True)
+        h_x = out.hidden_states[self.layer + 1]                             # hidden_states[i+1] = block i output
+        en_ids, en_mask = self.encode(en)
+        h_en = self.hidden_at(en_ids, en_mask, self.layer)
+        loss = self.info_nce(self.mean_pool(h_en, en_mask), self.mean_pool(h_x, x_mask), en, xs, self.temperature)
+        return loss, self.lb_loss(tap, x_mask)                              # LB on the target sentences
 
 
 class AFPObjective(_PairContrastive):
@@ -294,10 +297,9 @@ class HiddenOTObjective(SharedSetObjective):
     def loss(self, items):
         a = self.args
         en_ids, en_mask = self.encode([rec[ENGLISH] for rec, _ in items])
-        with self.reference():
-            en_ref = self.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states[self.layer + 1].float()
-        en_out, _ = self.forward(en_ids, en_mask, hidden_states=True)
-        h_en = en_out.hidden_states[self.layer + 1].float()
+        with self.reference():                    # English states are only used at block `layer`: stop there
+            en_ref = self.hidden_at(en_ids, en_mask, self.layer).float()
+        h_en = self.hidden_at(en_ids, en_mask, self.layer).float()
         ids, mask = self.encode([rec[t] for rec, t in items])
         out, tap = self.forward(ids, mask, self.moe_layers, hidden_states=True)
         h_x = out.hidden_states[self.layer + 1].float()
@@ -313,6 +315,62 @@ class HiddenOTObjective(SharedSetObjective):
         return total, {"ot_loss": ot.detach(), "keep_loss": keep.detach(), "lb_loss": lb.detach()}
 
 
+def default_router_align_layers(num_layers: int) -> List[int]:
+    """The layer range released by Bandarkar et al. (2026) for Marco-Nano (`-y 7 -x 19`, 1-indexed inclusive ->
+    0-indexed 6..18 of 28 layers), scaled to the backbone depth: 28 -> 6..18, 32 -> 7..21, 24 -> 5..15."""
+    lo, hi = round(6 * num_layers / 28), round(18 * num_layers / 28)
+    return list(range(lo, hi + 1))
+
+
+class RouterAlignObjective(SharedSetObjective):
+    """Bandarkar et al. (2026), "Cross-Lingual Alignment for Decoder-Only Models using MoE Routers" (arXiv
+    2610.01921; code github.com/lucasbandarkar/xl_moe_alignment, contrastive_training/contrastive_trainer.py).
+
+        L = LM(target) + 200 * alpha * mean_{l in M} KL(p_en,l || p_t,l)   (+ lambda_LB * LB, shared by every arm)
+
+    p_.,l = mean over the non-padding tokens of the dense softmax of the router logits of layer l, renormalised;
+    KL as F.kl_div(log(p_t + 1e-9), p_en, reduction="batchmean"), averaged over the layers of M. As in the released
+    code, gradients flow through BOTH sentences, and the English forward stops after the last layer of M (their
+    split forward drops the source tokens there): same loss, less compute."""
+    name = "router_align"
+    METRICS = ("lm_loss", "kl_loss", "lb_loss")
+
+    def setup_method(self):
+        a = self.args
+        L = self.ctx.moe.num_layers
+        layers = parse_layers(a.router_align_layers, L) or default_router_align_layers(L)
+        self.ra_layers = [l for l in layers if l in self.ctx.gates]
+        if not self.ra_layers:
+            raise ValueError(f"router_align: no MoE layer in {layers}")
+        self.coef = 200.0 * a.router_align_alpha
+        logger.info(f"router_align: layers {self.ra_layers}, KL weight {self.coef:g}")
+
+    @staticmethod
+    def profile(tap, layer, mask):
+        """[B, E]: token mean (padding masked) of the dense router softmax, renormalised (released code)."""
+        B, T = mask.shape
+        p = F.softmax(tap.logits[layer].float(), dim=-1).view(B, T, -1)
+        m = mask.unsqueeze(-1).float()
+        agg = (p * m).sum(1) / m.sum(1).clamp(min=1.0)
+        return agg / (agg.sum(-1, keepdim=True) + 1e-9)
+
+    def routing_kl(self, en_tap, en_mask, tap, mask):
+        per_layer = [F.kl_div(torch.log(self.profile(tap, l, mask) + 1e-9), self.profile(en_tap, l, en_mask),
+                              reduction="batchmean") for l in self.ra_layers]
+        return torch.stack(per_layer).mean()
+
+    def loss(self, items):
+        ids, mask = self.encode([rec[t] for rec, t in items])
+        out, tap = self.forward(ids, mask, self.moe_layers)           # LM + LB + routing of the target sentences
+        en_ids, en_mask = self.encode([rec[ENGLISH] for rec, _ in items])
+        with RouterTap(self.ctx.gates, self.ra_layers, stop_after=max(self.ra_layers)) as en_tap:
+            self.ctx.decoder(input_ids=en_ids, attention_mask=en_mask, use_cache=False)
+        kl = self.routing_kl(en_tap, en_mask, tap, mask)
+        lm, lb = self.lm_loss(out.last_hidden_state, ids, mask), self.lb_loss(tap, mask)
+        total = lm + self.coef * kl + self.lambda_lb * lb
+        return total, {"lm_loss": lm.detach(), "kl_loss": kl.detach(), "lb_loss": lb.detach()}
+
+
 def build_align_objective(method: str):
     if method in ("nested_otmoe", "nested_otmoe_en"):
         from otmoe.methods.nested_otmoe import NestedOTMoEObjective
@@ -320,5 +378,5 @@ def build_align_objective(method: str):
         obj = NestedOTMoEObjective()
         obj.name = method
         return obj
-    return {"cpt": CPTObjective, "midalign": MidAlignObjective, "afp": AFPObjective, "sara": SARAObjective,
+    return {"cpt": CPTObjective, "afp": AFPObjective, "sara": SARAObjective, "router_align": RouterAlignObjective,
             "hidden_ot": HiddenOTObjective}[method]()

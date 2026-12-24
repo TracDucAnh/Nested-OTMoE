@@ -22,7 +22,7 @@ align_set: data/alignment_set/xtreme40.json
 
 arms:
   # 'none' (no alignment) is always included as the reference arm
-  trained: [cpt, midalign, afp, sara, hidden_ot, nested_otmoe, nested_otmoe_en]
+  trained: [cpt, afp, sara, router_align, hidden_ot, nested_otmoe, nested_otmoe_en]
   inference: [router_steering, incline]
 
 # extra trained arms = an alignment method + extra align.py flags (ablations); each gets every downstream job and
@@ -30,7 +30,6 @@ arms:
 variants: {}
 #  nested_otmoe_lot05:   {method: nested_otmoe, align: {lambda_ot: 0.5}}
 #  nested_otmoe_l8-23:   {method: nested_otmoe, align: {layers: 8-23}}
-#  midalign_t01:         {method: midalign, align: {midalign_temperature: 0.1}}
 
 tasks: [xnli, pawsx, udpos, panx, squad, tydiqa]
 zeroshot_benchmarks: [xcopa, xstorycloze, mmmlu, mmlu_en]

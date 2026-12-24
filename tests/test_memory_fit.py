@@ -54,7 +54,7 @@ def test_gpu_share_is_a_noop_on_cpu(monkeypatch):
     assert gpu_share() == 0.5 and apply_gpu_share("cpu") is None
 
 
-@pytest.mark.parametrize("method", ["cpt", "midalign", "afp", "sara", "hidden_ot", "nested_otmoe"])
+@pytest.mark.parametrize("method", ["cpt", "afp", "sara", "router_align", "hidden_ot", "nested_otmoe"])
 def test_gradient_checkpointing_is_exact(clean, method):
     """Same alignment run with and without activation checkpointing -> the same adapter (every arm)."""
     import align

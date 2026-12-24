@@ -112,11 +112,11 @@ def test_variants_and_slicing(tmp_path):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     plan = load_plan(os.path.join(root, "configs", "plans", "small_granite3b.yaml"))
     plan["variants"] = {"nested_otmoe_lot05": {"method": "nested_otmoe", "align": {"lambda_ot": 0.5}},
-                        "midalign_t01": {"method": "midalign", "align": ["--midalign_temperature", "0.1"]}}
+                        "afp_t01": {"method": "afp", "align": ["--afp_temperature", "0.1"]}}
     jobs = build_jobs(plan, use_hub=False)
     c = jobs["align/nested_otmoe_lot05/s42"].build()
     assert c[c.index("--method") + 1] == "nested_otmoe" and c[c.index("--lambda_ot") + 1] == "0.5"
-    assert "ft/nested_otmoe_lot05/xnli/s42" in jobs and "zeroshot/midalign_t01/s42" in jobs
+    assert "ft/nested_otmoe_lot05/xnli/s42" in jobs and "zeroshot/afp_t01/s42" in jobs
     assert "diag/nested_otmoe_lot05/s42" not in jobs
 
     plan["run_dir"] = str(tmp_path / "run")
@@ -129,7 +129,7 @@ def test_variants_and_slicing(tmp_path):
     assert r.returncode == 0, r.stderr
     ids = [l.split()[1] for l in r.stdout.splitlines() if l.startswith("[todo]")]
     assert "align/nested_otmoe_lot05/s42" in ids and "ft/none/xnli/s42" in ids and "ftint/router_steering/xnli/s42" in ids
-    assert not any(i.startswith("align/midalign") or "/pawsx/" in i or "incline" in i for i in ids)
+    assert not any(i.startswith("align/afp") or "/pawsx/" in i or "incline" in i for i in ids)
 
 
 @pytest.mark.parametrize("n_gpus", [2, 3])
@@ -168,3 +168,53 @@ def test_without_barrier_stages_overlap(tmp_path):
     last_align_end = max(e["t"] for e in evs if e["ev"] == "end" and stage[e["job"]] == 1)
     first_ft_start = min(e["t"] for e in evs if e["ev"] == "start" and stage[e["job"]] == 3)
     assert first_ft_start < last_align_end          # ft/none/* overlaps the last alignment job
+
+
+def test_stale_budget_detected_and_archived(tmp_path):
+    """A finished align job trained with another budget (5 epochs, the protocol now says 3) and everything built on
+    its adapter are reported; run_plan stops, --archive_stale renames them so that they run again."""
+    import subprocess
+
+    import yaml
+
+    from otmoe.pipeline import build_jobs, load_plan, stale_jobs
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    plan = load_plan(os.path.join(root, "configs", "plans", "small_granite3b.yaml"))
+    plan["run_dir"] = str(tmp_path / "run")
+    plan["hub"]["namespace"] = None
+    jobs = build_jobs(plan, use_hub=False)
+    with open(os.path.join(root, plan["align_config"])) as f:
+        epochs = yaml.safe_load(f)["num_train_epochs"]
+
+    def finish(jid, cfg=None):
+        d = jobs[jid].out_dir
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "DONE.json"), "w") as f:
+            json.dump({"adapter_local": os.path.join(d, "final"), "adapter_hub": None}, f)
+        if cfg is not None:
+            c = jobs[jid].build()
+            used = {"num_train_epochs": epochs, "learning_rate": 2e-4, "seed": 42,
+                    "align_batch_size": int(c[c.index("--align_batch_size") + 1]), **cfg}
+            with open(os.path.join(d, "config.yaml"), "w") as f:
+                yaml.safe_dump(used, f)
+
+    finish("align/cpt/s42", {"num_train_epochs": epochs + 2})       # old budget
+    finish("ft/cpt/xnli/s42")                                       # built on the old adapter
+    finish("align/afp/s42", {})                                     # current budget
+    finish("ft/afp/xnli/s42")
+    stale = stale_jobs(jobs)
+    assert set(stale) == {"align/cpt/s42", "ft/cpt/xnli/s42"}, stale
+    assert "num_train_epochs" in stale["align/cpt/s42"]
+
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(plan))
+    env = dict(os.environ, PYTHONPATH=os.path.join(root, "src"))
+    run = lambda *extra: subprocess.run([sys.executable, "scripts/run_plan.py", "--plan", str(path), "--no_hub",
+                                         "--dry_run", *extra], cwd=root, capture_output=True, text=True, env=env)
+    r = run()
+    assert r.returncode != 0 and "[stale] align/cpt/s42" in r.stdout and "--archive_stale" in r.stderr
+    r = run("--archive_stale", "--arms", "cpt", "--tasks", "xnli")
+    assert r.returncode == 0, r.stderr
+    assert os.path.exists(jobs["align/cpt/s42"].done_path)         # dry run: nothing renamed
+    assert "align/cpt/s42" not in [l.split()[1] for l in r.stdout.splitlines() if l.startswith("[todo]")]

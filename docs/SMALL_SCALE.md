@@ -189,7 +189,7 @@ python scripts/run_plan.py --plan ... --no_stage_barrier   # cho các stage ch�
 
 Với `--stages`, job cần kết quả của một stage chưa chạy sẽ bị bỏ qua (có in ra). Chạy lại đúng lệnh là resume.
 
-Tổng khoảng 89 job cho mỗi seed. Ngân sách: align 5 epoch (≈ 6.1k bước, batch 64); fine-tune theo số epoch của
+Tổng khoảng 88 job cho mỗi seed. Ngân sách: align 3 epoch (≈ 3.65k bước, batch 64); fine-tune theo số epoch của
 XTREME (XNLI/PAWS-X 5, POS/NER 10, QA 3), batch 64, có early stopping theo English dev. Ước lượng thô (chưa đo trên máy
 thật): mỗi job align vài giờ đến nửa ngày trên một GPU 80 GB (Nested-OTMoE chậm nhất); toàn bộ seed 42 khoảng
 2–4 ngày trên 8 GPU. Thời gian thật của từng job được in trong `runs/small_granite3b.out` (`[ok] ... (xx min)`).
@@ -234,7 +234,7 @@ python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --gpus 3,4
 python scripts/run_plan.py --plan configs/plans/small_granite3b_ablation.yaml
 
 # một lát cắt của plan: vài arm, vài task, bỏ một nhóm job (kèm các job phụ thuộc)
-python scripts/run_plan.py --plan ... --arms midalign,nested_otmoe --tasks xnli,squad
+python scripts/run_plan.py --plan ... --arms afp,nested_otmoe --tasks xnli,squad
 python scripts/run_plan.py --plan ... --exclude 'zeroshot/*' 'zsselect/*'
 python scripts/run_plan.py --plan ... --only 'align/*'                 # chỉ align (kèm phụ thuộc)
 ```
@@ -253,7 +253,7 @@ Thêm vào khoá `variants` của plan (hoặc của một bản sao plan, cùng
 variants:
   nested_otmoe_lot05:  {method: nested_otmoe, align: {lambda_ot: 0.5}}     # cờ của scripts/align.py
   nested_otmoe_l8-23:  {method: nested_otmoe, align: {layers: 8-23}}
-  midalign_t01:        {method: midalign, align: {midalign_temperature: 0.1}}
+  afp_t01:             {method: afp, align: {afp_temperature: 0.1}}
 ```
 
 - Mỗi biến thể có đủ các bước sau align như một arm thường (representation, zero-shot, 6 task XTREME). Adapter
@@ -272,6 +272,12 @@ variants:
   `resume_from_checkpoint: auto` trong `configs/protocol/align.yaml`).
 - Muốn chạy lại một job: xoá thư mục output của nó (ví dụ `rm -r runs/small_granite3b/ft/afp/xnli/s42`) rồi chạy
   lại lệnh.
+- `[stale] ...` rồi lệnh dừng: một job align đã xong với ngân sách khác cấu hình hiện tại (ví dụ 5 epoch trong khi
+  `configs/protocol/align.yaml` giờ là 3), kèm các job xây trên adapter của nó. Chúng không so sánh được với các
+  arm train bây giờ. Chạy lại lệnh với `--archive_stale`: các thư mục này được đổi tên thành
+  `<dir>.stale-<thời gian>` (không xoá) và được train lại. Thêm `--dry_run` để xem trước danh sách.
+- `report.md` chỉ gồm các arm có trong pool của plan (`protocol.json`). Kết quả cũ của arm đã bỏ khỏi pool (ví
+  dụ `midalign`) bị bỏ qua, log có dòng `[collect] ignoring arms outside the plan's pool`.
 - OOM: trước khi train, job đã dò bộ nhớ và tự chọn micro-batch / gradient checkpointing (mục 4.2, dòng
   `memory probe: ...` trong log). Nếu vẫn OOM giữa chừng, micro-batch tự giảm một nửa và giữ nguyên kích thước mới
   đến hết job. Dòng `micro-batch lowered to ...` trong log cho biết điều này đã xảy ra. Fine-tune: kết quả

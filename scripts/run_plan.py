@@ -5,7 +5,7 @@
     python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml                # run / resume
     python scripts/run_plan.py --plan ... --only 'align/*'                              # a subset (+ its deps)
     python scripts/run_plan.py --plan ... --gpus 0,1,2,3 --slots_per_gpu 2
-    python scripts/run_plan.py --plan ... --arms midalign,nested_otmoe --tasks xnli,squad   # a slice of the plan
+    python scripts/run_plan.py --plan ... --arms afp,nested_otmoe --tasks xnli,squad   # a slice of the plan
     python scripts/run_plan.py --plan ... --exclude 'zeroshot/*' 'zsselect/*'               # drop jobs (+ dependents)
 
 Stages run one after the other (default): 1 alignment -> 2 representation + diagnostics -> 3 XTREME fine-tuning
@@ -30,7 +30,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from otmoe.pipeline import build_jobs, exclude_jobs, load_plan, schedule, select_jobs, trained_arms  # noqa: E402
+from otmoe.pipeline import build_jobs, exclude_jobs, load_plan, schedule, select_jobs, stale_jobs, trained_arms  # noqa: E402
 
 
 def main(argv=None):
@@ -54,6 +54,11 @@ def main(argv=None):
     p.add_argument("--no_hub", action="store_true", help="debug: keep aligned adapters local (no Hub push)")
     p.add_argument("--max_retries", type=int, default=1)
     p.add_argument("--dry_run", action="store_true")
+    p.add_argument("--archive_stale", action="store_true",
+                   help="rename finished jobs trained with another alignment budget (and the jobs built on them) to "
+                        "<dir>.stale-<time> so that they run again (nothing is deleted)")
+    p.add_argument("--allow_stale", action="store_true",
+                   help="keep finished jobs with another alignment budget (NOT comparable; for inspection only)")
     a = p.parse_args(argv)
 
     plan = load_plan(a.plan)
@@ -65,6 +70,9 @@ def main(argv=None):
         plan["tasks"] = a.tasks.split(",")
     if a.benchmarks:
         plan["zeroshot_benchmarks"] = a.benchmarks.split(",")
+    # the baseline pool of the plan (before any --arms slice): collect_and_analyze.py ignores results of other arms
+    pool = ["none"] + list(plan["arms"].get("trained", [])) + list(plan.get("variants") or {}) + \
+        list(plan["arms"].get("inference", []))
     if a.arms:
         keep = set(a.arms.split(","))
         known = set(plan["arms"].get("trained", [])) | set(plan.get("variants") or {}) | \
@@ -94,7 +102,22 @@ def main(argv=None):
     if plan["align_global_batch"] % plan["align_gpus"]:
         sys.exit("align_global_batch must be divisible by align_gpus")
 
-    jobs = exclude_jobs(select_jobs(build_jobs(plan, use_hub), a.only), a.exclude)
+    all_jobs = build_jobs(plan, use_hub)
+    stale = stale_jobs(all_jobs)
+    if stale and not a.allow_stale:
+        for j, why in sorted(stale.items(), key=lambda x: (all_jobs[x[0]].stage, x[0])):
+            print(f"[stale] {j}: {why}")
+        if not a.archive_stale:
+            sys.exit(f"{len(stale)} finished job(s) do not match the current alignment budget (listed above) and "
+                     "are not comparable with the arms trained now. Re-run with --archive_stale to move them to "
+                     "<dir>.stale-<time> and train them again (or --allow_stale to keep them, not recommended).")
+        if not a.dry_run:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            for j in stale:
+                d = all_jobs[j].out_dir.rstrip("/")
+                os.rename(d, f"{d}.stale-{stamp}")
+            print(f"[stale] {len(stale)} job dir(s) moved to *.stale-{stamp}; they will run again")
+    jobs = exclude_jobs(select_jobs(all_jobs, a.only), a.exclude)
     if a.stages:
         want = {int(x) for x in a.stages.split(",")}
         kept = {j: job for j, job in jobs.items() if job.stage in want}
@@ -115,13 +138,14 @@ def main(argv=None):
         arms.update({k: v["method"] for k, v in trained_arms(plan).items()})
         with open(path, "w") as f:
             json.dump(arms, f, indent=1)
+        protocol = {"align_set": plan["align_set"], "arms": pool}
         man = os.path.splitext(plan["align_set"])[0] + ".manifest.json"
         if os.path.exists(man):   # language set of the shared alignment set: declared language sets of the analysis
             with open(man) as f:
                 m = json.load(f)
-            with open(os.path.join(plan["run_dir"], "protocol.json"), "w") as f:
-                json.dump({"align_set": plan["align_set"], "sha256_16": m.get("sha256_16"),
-                           "align_languages": m["languages"]}, f, indent=1)
+            protocol.update({"sha256_16": m.get("sha256_16"), "align_languages": m["languages"]})
+        with open(os.path.join(plan["run_dir"], "protocol.json"), "w") as f:
+            json.dump(protocol, f, indent=1)
     log_dir = os.path.join(plan["run_dir"], "logs")
     print(f"plan {a.plan}: {len(jobs)} jobs, GPUs {gpus}, {plan['slots_per_gpu']} slot(s)/GPU, seeds {plan['seeds']}")
     t0 = time.time()

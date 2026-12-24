@@ -9,15 +9,15 @@ lb_loss_coef: 0.01               # lambda_LB, same LB term (all MoE layers, targ
 # shared alignment set (FLORES-200 dev+devtest + NTREX-128 + TED, English-pivoted, 2000 items / language)
 align_set: data/alignment_set/xtreme40.json
 align_batch_size: 64             # items per optimizer step (plans set align_global_batch=64 / align_gpus per rank)
-align_micro_batch_size: 32       # = in-batch negatives of the contrastive arms (MidAlign uses mini-batches of 32);
+align_micro_batch_size: 32       # = in-batch negatives of AFP's contrastive term (contrastive mini-batch of 32);
                                  # halved automatically on OOM (logged as micro_batch_size in train_log.jsonl)
 align_min_micro_batch_size: 1
 align_max_length: 128
 
-# optimization: 5 passes over the shared set (~78k items -> ~1.2k steps/epoch at global batch 64, ~6.1k steps,
-# ~390k item presentations). Reference points: MidAlign = 5 alignment epochs (10 alternating, early stop),
-# AFP = 10k steps x 128 (~1.3M pairs), SARA = 2 epochs x 256 over ~70k items; ours sits between them.
-num_train_epochs: 5
+# optimization: 3 passes over the shared set (~78k items -> ~1.22k steps/epoch at global batch 64, ~3.65k steps,
+# ~234k item presentations). 3 rather than 5: the shared set is small (2000 items / language) and later epochs
+# risk overfitting it. Reference points: SARA = 2 epochs x 256 over ~70k items, AFP = 10k steps x 128 (~1.3M pairs).
+num_train_epochs: 3
 learning_rate: 2.0e-4
 warmup_ratio: 0.03
 weight_decay: 0.0
@@ -39,7 +39,6 @@ resume_from_checkpoint: auto    # an interrupted alignment job resumes from its 
 log_every: 10
 
 # ---- per-arm hyper-parameters: paper defaults, never tuned on evaluation data ----
-midalign_temperature: 1.5        # MidAlign (Liu & Niehues, 2025): 1.5 for Qwen, 0.1 for Llama (tuned on dev)
 afp_layer: 0                     # AFP (Li et al., NAACL 2024): first layer after the embeddings
 afp_temperature: 0.05
 afp_alpha: 1.5

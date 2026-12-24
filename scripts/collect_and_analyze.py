@@ -71,6 +71,20 @@ def seed_of(path):
     return int(os.path.basename(os.path.dirname(path))[1:])
 
 
+def results(pattern):
+    """glob without archived runs (run_plan.py --archive_stale renames them to <dir>.stale-<time>)."""
+    return sorted(p for p in glob.glob(pattern) if ".stale-" not in p)
+
+
+def arm_pool(run_dir):
+    """Arms of the plan's baseline pool (protocol.json written by run_plan.py); None = keep every arm found."""
+    path = os.path.join(run_dir, "protocol.json") if run_dir else None
+    if path and os.path.exists(path):
+        pool = load_json(path).get("arms")
+        return set(pool) if pool else None
+    return None
+
+
 # ------------------------------------------------------------------------------------------ collection
 def collect(run_dir):
     rows, units = [], {}          # units[(arm, seed, dataset, lang)] = path
@@ -82,7 +96,7 @@ def collect(run_dir):
             rows.append({"arm": arm, "seed": seed, "stage": stage, "dataset": ds, "lang": lang, "metric": metric,
                          "value": float(value)})
 
-    for path in glob.glob(f"{run_dir}/represent/*/s*/results.json"):
+    for path in results(f"{run_dir}/represent/*/s*/results.json"):
         arm, s, r = path.split(os.sep)[-3], seed_of(path), load_json(path)
         for ds, per in r.get("retrieval", {}).items():
             for lang, v in per.items():
@@ -99,7 +113,7 @@ def collect(run_dir):
         npz = os.path.join(os.path.dirname(path), "viz_embeddings.npz")
         if os.path.exists(npz) and arm not in extras["viz"]:
             extras["viz"][arm] = npz
-    for path in glob.glob(f"{run_dir}/zeroshot/*/s*/results.json"):
+    for path in results(f"{run_dir}/zeroshot/*/s*/results.json"):
         arm, s, r = path.split(os.sep)[-3], seed_of(path), load_json(path)
         for b, per in r.get("benchmarks", {}).items():
             for lang, v in per.items():
@@ -109,7 +123,7 @@ def collect(run_dir):
                 add(arm, s, "zeroshot", b, lang, "accuracy", v.get("accuracy"))
                 units[(arm, s, b, lang)] = os.path.join(os.path.dirname(path), f"units.{b}.{lang}.jsonl")
     for stage in ("ft", "ftint"):
-        for path in glob.glob(f"{run_dir}/{stage}/*/*/s*/results.json"):
+        for path in results(f"{run_dir}/{stage}/*/*/s*/results.json"):
             parts = path.split(os.sep)
             arm, task, s, r = parts[-4], parts[-3], seed_of(path), load_json(path)
             if r.get("not_applicable"):
@@ -127,9 +141,21 @@ def collect(run_dir):
                         if m in v:
                             add(arm, s, "xtreme", folder, lang, m, v[m])
                     units[(arm, s, folder, lang)] = os.path.join(os.path.dirname(path), f"units.{folder}.{lang}.jsonl")
-    for path in glob.glob(f"{run_dir}/align/*/s*/DONE.json"):
+    for path in results(f"{run_dir}/align/*/s*/DONE.json"):
         arm, s = path.split(os.sep)[-3], seed_of(path)
         extras["budget"][f"{arm}/s{s}"] = load_json(path).get("budget") or {}
+    pool = arm_pool(run_dir)
+    if pool is not None:                     # results of arms removed from the pool (e.g. an old run) are ignored
+        dropped = sorted({r["arm"] for r in rows} - pool)
+        if dropped:
+            print(f"[collect] ignoring arms outside the plan's pool: {dropped}")
+        rows = [r for r in rows if r["arm"] in pool]
+        units = {k: v for k, v in units.items() if k[0] in pool}
+        for key in ("geometry", "viz"):
+            extras[key] = {a: v for a, v in extras[key].items() if a in pool}
+        extras["ft_logs"] = {t: {a: v for a, v in per.items() if a in pool} for t, per in extras["ft_logs"].items()}
+        extras["budget"] = {r: b for r, b in extras["budget"].items() if r.split("/")[0] in pool}
+        extras["na"] = {k: v for k, v in extras["na"].items() if k[0] in pool}
     extras["geometry"] = {a: {k: float(np.mean([g[k] for g in v])) for k in ("align", "uniform")}
                           for a, v in extras["geometry"].items()}
     extras["na"] = {f"{a}|{d}": sorted(v) for (a, d), v in extras["na"].items()}
@@ -164,7 +190,7 @@ def alignment_languages(run_dir):
     if langs is None and run_dir:
         import yaml
 
-        for cfg in glob.glob(f"{run_dir}/align/*/s*/config.yaml"):
+        for cfg in results(f"{run_dir}/align/*/s*/config.yaml"):
             with open(cfg, encoding="utf-8") as f:
                 aset = (yaml.safe_load(f) or {}).get("align_set")
             man = os.path.splitext(aset)[0] + ".manifest.json" if aset else None

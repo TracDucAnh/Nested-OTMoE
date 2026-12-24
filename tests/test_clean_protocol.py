@@ -35,7 +35,7 @@ def test_alignment_set_is_shared_and_deterministic(clean, tiny):
     assert all(t != "eng_Latn" for _, t in a["items"])
 
 
-@pytest.mark.parametrize("method", ["cpt", "midalign", "afp", "sara", "hidden_ot", "nested_otmoe", "nested_otmoe_en"])
+@pytest.mark.parametrize("method", ["cpt", "afp", "sara", "router_align", "hidden_ot", "nested_otmoe", "nested_otmoe_en"])
 def test_every_alignment_arm_runs(clean, method):
     _align(clean, method, clean["model"], os.path.join(clean["root"], "align", method))
 
@@ -64,7 +64,7 @@ def test_granite_fused_experts_align_and_finetune(clean):
     from otmoe.modeling import load_backbone
 
     out = os.path.join(clean["root"], "granite_align")
-    done = _align(clean, "midalign", clean["granite"], out)
+    done = _align(clean, "afp", clean["granite"], out)
     # merged backbone differs from the base model (the adapter touched attention + fused experts)
     import torch
 
@@ -93,7 +93,7 @@ def test_full_plan_on_cpu(clean):
     plan = {"tag": "tiny", "model": clean["model"], "run_dir": run, "seeds": [42], "gpus": [0], "slots_per_gpu": 4,
             "align_gpus": 1, "align_global_batch": 4, "align_config": clean["align_cfg"],
             "finetune_config": clean["ft_cfg"], "align_set": clean["align_set"], "hub": {"namespace": None},
-            "arms": {"trained": ["midalign", "nested_otmoe"], "inference": ["router_steering", "incline"]},
+            "arms": {"trained": ["afp", "nested_otmoe"], "inference": ["router_steering", "incline"]},
             "tasks": ["xnli", "udpos", "squad"],
             "extra": {"align": ["--device", "cpu"],
                       "finetune": ["--data_dir", x, "--dtype", "float32"],
@@ -109,6 +109,11 @@ def test_full_plan_on_cpu(clean):
                          cwd=ROOT, env=env, capture_output=True, text=True)
     assert dry.returncode == 0, dry.stderr
     assert "ftint/incline/xnli/s42" in dry.stdout and "ftint/incline/udpos/s42" not in dry.stdout
+    # leftovers of an old run: an arm removed from the pool and an archived (stale) job -> both ignored by collect
+    for d in ("zeroshot/midalign/s42", "zeroshot/afp/s42.stale-20260101-000000"):
+        os.makedirs(os.path.join(run, d), exist_ok=True)
+        with open(os.path.join(run, d, "results.json"), "w") as f:
+            json.dump({"benchmarks": {"xcopa": {"vi": {"accuracy": 99.0}}}}, f)
     r = subprocess.run([sys.executable, "scripts/run_plan.py", "--plan", path, "--no_hub", "--max_retries", "0"],
                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=1800)
     logs = os.path.join(run, "logs")
@@ -133,7 +138,8 @@ def test_full_plan_on_cpu(clean):
     assert summary["align_budget"]["nested_otmoe/s42"]["optimizer_steps"] > 0
     sig = summary["significance"]["xnli"]["nested_otmoe_vs_none"]
     assert set(sig) >= {"diff", "p", "ci95", "per_seed", "seeds"}
-    assert summary["representation"]["midalign"]["tatoeba"][0] is not None
+    assert summary["representation"]["afp"]["tatoeba"][0] is not None
+    assert "midalign" not in summary["zeroshot"] and "midalign" not in summary["xtreme"]
     assert "xnli" in summary["significance"]
     for f in ("README.md", "tables/report.md", "tables/tables.tex", "tables/results_tidy.csv",
               "figures/main/xtreme_by_dataset.png", "figures/main/gain_by_language_xnli.png",

@@ -4,7 +4,7 @@ cross-lingual evaluation on every test language. Nothing is pushed to the Hub.
 
     # trained arm: backbone = base model + alignment adapter (Hub repo or local dir), merged
     python scripts/finetune_eval.py --task xnli --model ibm-granite/granite-3.1-3b-a800m-base \
-        --init_adapter <ns>/otmoe-granite3b-midalign-s42 --out_dir runs/small/ft/midalign/xnli/s42
+        --init_adapter <ns>/otmoe-granite3b-afp-s42 --out_dir runs/small/ft/afp/xnli/s42
     # no-alignment arm (also saves its fine-tuned model locally for the inference-time arms)
     python scripts/finetune_eval.py --task xnli --model ... --out_dir runs/.../ft/none/xnli/s42 \
         --save_dir runs/.../ft/none/xnli/s42/model

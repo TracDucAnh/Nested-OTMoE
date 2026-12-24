@@ -274,6 +274,62 @@ class Running:
     start: float = field(default_factory=time.time)
 
 
+# ------------------------------------------------------------------------------- stale results (budget changed)
+# The shared alignment budget: a finished align job trained with other values is not comparable with the arms
+# trained now (e.g. 5 epochs before, 3 epochs now), and neither is anything built on its adapter.
+BUDGET_KEYS = ("num_train_epochs", "max_steps", "learning_rate", "warmup_ratio", "align_batch_size",
+               "align_micro_batch_size", "align_max_length", "lb_loss_coef", "lambda_lb", "align_set", "seed")
+
+
+def _cmd_values(cmd: List[str]) -> dict:
+    """--key value pairs of a command (the --config file first, then the flags that override it)."""
+    vals = {}
+    if "--config" in cmd:
+        with open(cmd[cmd.index("--config") + 1], encoding="utf-8") as f:
+            vals.update(yaml.safe_load(f) or {})
+    for i, tok in enumerate(cmd[:-1]):
+        if tok.startswith("--") and tok != "--config" and not cmd[i + 1].startswith("--"):
+            vals[tok[2:]] = yaml.safe_load(cmd[i + 1])
+    return vals
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+        return abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)), abs(float(b)))
+    return a == b
+
+
+def budget_mismatch(job: Job) -> Dict[str, tuple]:
+    """{key: (used, expected)} for a finished align job whose resolved config differs from the current plan."""
+    path = os.path.join(job.out_dir, "config.yaml")
+    if job.kind != "align" or not job.is_done() or not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        used = yaml.safe_load(f) or {}
+    want = _cmd_values(job.build())
+    return {k: (used.get(k), want[k]) for k in BUDGET_KEYS if k in want and k in used and not _same(used[k], want[k])}
+
+
+def stale_jobs(jobs: Dict[str, Job]) -> Dict[str, str]:
+    """Finished jobs that are not comparable with the current plan: align jobs with another budget, and every
+    finished job that (transitively) uses their adapter. -> {job id: reason}"""
+    stale = {}
+    for j, job in jobs.items():
+        mm = budget_mismatch(job)
+        if mm:
+            stale[j] = ", ".join(f"{k} {u} != {w}" for k, (u, w) in sorted(mm.items()))
+    changed = True
+    while changed:
+        changed = False
+        for j, job in jobs.items():
+            if j not in stale and job.kind != "collect" and job.is_done():
+                bad = [d for d in job.deps if d in stale]
+                if bad:
+                    stale[j] = f"built on {bad[0]}"
+                    changed = True
+    return stale
+
+
 def select_jobs(jobs: Dict[str, Job], patterns: Optional[List[str]]) -> Dict[str, Job]:
     """Keep jobs matching any glob pattern, plus everything they (transitively) depend on."""
     if not patterns:
