@@ -44,7 +44,8 @@ stage, baseline pool (toàn prior work), ngân sách huấn luyện chung, bench
    FLORES không còn là phép đo sạch. Belebele cũng không thuộc XTREME.
    → Bỏ toàn bộ benchmark dựng trên FLORES.
 6. **Một backbone, một seed, không kiểm định.**
-   → Bậc thang backbone, 3 seed cho bảng cuối, paired bootstrap, báo cáo mean ± std.
+   → Bậc thang backbone, 3 seed cho bảng cuối, paired bootstrap phân cấp trên mọi seed, báo cáo mean ± std và
+   CI 95%; go/no-go dùng biên non-inferiority định trước.
 7. **Chọn siêu tham số không minh bạch.** → Baseline dùng giá trị mặc định của bài gốc. Các phương pháp
    inference-time được chọn một lần trên dev (XNLI dev cho XTREME, XCOPA dev cho zero-shot) với lưới 4 cấu hình
    như nhau. Không có gì được chọn trên test.
@@ -223,8 +224,11 @@ trong dữ liệu align. Benchmark prompting XNLI/XQuAD của protocol cũ đư�
 - **XTREME score** = trung bình của 4 nhóm (phân loại, cấu trúc, QA, retrieval), như leaderboard XTREME.
   **XTREME-FT** = trung bình 7 bộ có fine-tune; đây là tập mà mọi arm đều có.
 - Seed: mean ± std (std chỉ có khi có từ 2 seed trở lên).
-- Kiểm định: paired bootstrap 1000 lần, phân tầng theo ngôn ngữ, một phía, cho (i) mỗi arm so với `none` và
-  (ii) Nested-OTMoE so với baseline tốt nhất của từng bộ dữ liệu.
+- Kiểm định: paired bootstrap phân cấp, 1000 lần, trên **mọi seed chung** của hai arm. Mỗi lần lấy mẫu lại:
+  rút seed có hoàn lại (khi có từ 2 seed, để phương sai giữa các seed vào khoảng tin cậy), rồi rút lại câu test
+  trong từng ngôn ngữ, cùng chỉ số câu cho cả hai arm (paired). Báo cáo Δ trung bình theo seed, CI 95%, p một
+  phía và Δ của từng seed. So sánh: (i) mỗi arm với `none`; (ii) Nested-OTMoE với baseline tốt nhất của từng bộ
+  dữ liệu; (iii) Nested-OTMoE với từng ablation (`nested_otmoe_en`, các biến thể).
 - Near/far: chia ngôn ngữ tại trung vị routing divergence của backbone chưa align. Báo cáo Δ so với `none` cho
   từng nhóm. Đây là kiểm định trực tiếp giả thuyết của phương pháp: nhiều anchor có lợi hơn với ngôn ngữ "xa".
 - Script `scripts/collect_and_analyze.py` sinh `report.md`, `tables.tex` (booktabs), `summary.json`,
@@ -283,8 +287,11 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 
 **Go/no-go sau small-scale** (định trước, trước khi xem số):
 1. Nested-OTMoE > `none` trên XTREME-FT, p < 0.05 ở ít nhất một nửa số bộ dữ liệu.
-2. Nested-OTMoE ≥ baseline tốt nhất trên XTREME-FT (không thua có ý nghĩa thống kê).
-3. Nested-OTMoE > `nested_otmoe_en` (nhiều anchor có đóng góp thực).
+2. Nested-OTMoE **không kém hơn** baseline tốt nhất (non-inferiority, biên δ = 0.5 điểm, cố định từ trước): cận
+   dưới CI 95% của Δ(Nested − baseline tốt nhất) > −0.5 trên ít nhất 5/7 bộ XTREME-FT. "Không thua có ý nghĩa
+   thống kê" chưa đủ, vì một CI rộng (ít seed, ít câu) luôn cho kết luận đó.
+3. Nested-OTMoE > `nested_otmoe_en` (nhiều anchor có đóng góp thực): Δ > 0 với p < 0.05 trên ít nhất một nửa
+   số bộ XTREME-FT (so sánh (iii) ở trên).
 4. MMLU-en giảm không quá 1 điểm so với `none`.
 
 Đạt 1, 2, 4 thì lên 8B. Không đạt thì phân tích theo near/far và routing divergence trước khi tốn compute.
@@ -300,6 +307,21 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 - [x] Tập con train/đánh giá lấy mẫu theo seed, giống hệt nhau giữa các arm
 - [x] Siêu tham số baseline = mặc định của bài gốc; arm inference-time chọn trên dev với lưới có cùng kích thước
 - [x] Không benchmark nào trùng nguồn với dữ liệu align (FLORES)
+- [x] **Mọi arm chỉ đọc câu trong tập align chung**: Nested-OTMoE dò anchor (Stage 0) trên chính các bản ghi
+      FLORES của tập chung, không đọc `data/processed_alignment`; INCLINE và Router Steering lấy cặp song song và
+      câu English tổng quát từ tập chung
+- [x] Không phương pháp nào thấy câu test lúc chọn cấu hình: Router Steering lấy prompt task từ XStoryCloze
+      **train** (en) + MMLU **validation** (zero-shot) và từ tập train tiếng Anh của task (XTREME); lưới chọn trên
+      XCOPA dev / XNLI dev
+- [x] Cùng ngôn ngữ cho mọi arm: điểm mỗi bộ = trung bình trên tập ngôn ngữ khai báo trước (ngôn ngữ test ∩ ngôn
+      ngữ của tập align, không English). Arm nào thiếu một ngôn ngữ trong tập đó thì N/A. Phương pháp
+      inference-time không áp dụng được ở một ngôn ngữ thì N/A ở ngôn ngữ đó, không lấy điểm backbone. Ngôn ngữ
+      ngoài tập align (XCOPA ht, qu) báo cáo riêng
+- [x] Resume không đổi thí nghiệm: Nested-OTMoE dùng lại hỗn hợp anchor đã lưu; lần dò đầu tiên chạy trên
+      backbone (tắt adapter)
+- [x] Ngân sách so sánh là **cùng item và cùng số bước**, không phải cùng FLOPs: số forward mỗi bước khác nhau
+      giữa các method (contrastive 1 forward ghép, SARA/Hidden-OT thêm forward tham chiếu, Nested-OTMoE thêm
+      forward anchor và lần dò Stage 0). `report.md` in số bước, thời gian thật và sai khác do OOM của từng arm
 - [x] Mọi sai khác so với bài gốc được liệt kê (mục 11)
 
 ## 11. Các sai khác so với bài gốc (ghi vào bài)
@@ -315,7 +337,9 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 6. **BUCC**: retrieval trên cặp vàng (bản HF không có tập câu nhiễu).
 7. **jv**: chỉ có dữ liệu align từ FLORES.
 8. **INCLINE / Router Steering**: dữ liệu song song và câu English tổng quát lấy từ tập align chung (không dùng
-   tập riêng của bài gốc).
+   tập riêng của bài gốc). Prompt task của Router Steering lấy từ split train/validation, không bao giờ từ test.
+9. **Nested-OTMoE**: 200 câu dò mỗi ngôn ngữ lấy từ các bản ghi FLORES **của tập align chung** (cấu hình cũ đọc
+   thẳng FLORES trên đĩa, có thể ra ngoài tập chung).
 
 ## 12. Tài liệu tham khảo
 

@@ -22,8 +22,9 @@ Conventions (docs/CLEAN_PROTOCOL.md §6)
   * XTREME score = mean of the 4 category means (classification, structured prediction, QA, retrieval), as on
     the XTREME leaderboard; "XTREME-FT" = mean over the 7 fine-tuned datasets only (the set every arm has).
   * seeds: mean (± std when >1 seed).
-  * significance: paired bootstrap (1000 resamples, stratified by language) of each arm vs `none` and of the
-    main method vs the best baseline, on the first seed shared by both arms; one-sided p-value.
+  * significance: hierarchical paired bootstrap (1000 resamples; seeds with replacement, then test items per
+    language, paired across arms) of each arm vs `none` and of the main method vs the best baseline, over EVERY
+    seed shared by both arms; Delta = seed mean, 95% CI, one-sided p-value, Delta per seed.
   * near/far: languages split at the median routing divergence of the unaligned backbone (Tatoeba pairs,
     entropy-normalized JS averaged over MoE layers); gain = arm - none averaged over XTREME-FT datasets.
 """
@@ -45,6 +46,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 MAIN = "nested_otmoe"
 REFERENCES = ("none", "cpt")
 ABLATIONS = ("nested_otmoe_en",)
+NI_MARGIN = 0.5      # non-inferiority margin (points) of go/no-go criterion 2, fixed before seeing results
 INFERENCE = ("router_steering", "incline")   # no representation stage (they act at inference on a fine-tuned model)
 from otmoe.viz import ARM_LABEL, ARM_ORDER  # noqa: E402
 # dataset -> (category, primary metric)
@@ -72,7 +74,8 @@ def seed_of(path):
 # ------------------------------------------------------------------------------------------ collection
 def collect(run_dir):
     rows, units = [], {}          # units[(arm, seed, dataset, lang)] = path
-    extras = {"geometry": defaultdict(list), "viz": {}, "ft_logs": defaultdict(dict)}
+    extras = {"geometry": defaultdict(list), "viz": {}, "ft_logs": defaultdict(dict), "na": defaultdict(set),
+              "budget": {}}
 
     def add(arm, seed, stage, ds, lang, metric, value):
         if value is not None:
@@ -100,6 +103,9 @@ def collect(run_dir):
         arm, s, r = path.split(os.sep)[-3], seed_of(path), load_json(path)
         for b, per in r.get("benchmarks", {}).items():
             for lang, v in per.items():
+                if arm in INFERENCE and not v.get("intervention_applied", True):
+                    extras["na"][(arm, b)].add(lang)     # not applied -> N/A, never the backbone's score
+                    continue
                 add(arm, s, "zeroshot", b, lang, "accuracy", v.get("accuracy"))
                 units[(arm, s, b, lang)] = os.path.join(os.path.dirname(path), f"units.{b}.{lang}.jsonl")
     for stage in ("ft", "ftint"):
@@ -114,12 +120,19 @@ def collect(run_dir):
                 "accuracy", (r.get("dev_en") or {}).get("f1")))
             for folder, per in r.get("tests", {}).items():
                 for lang, v in per.items():
+                    if arm in INFERENCE and not v.get("intervention_applied", True):
+                        extras["na"][(arm, folder)].add(lang)
+                        continue
                     for m in ("accuracy", "f1", "em"):
                         if m in v:
                             add(arm, s, "xtreme", folder, lang, m, v[m])
                     units[(arm, s, folder, lang)] = os.path.join(os.path.dirname(path), f"units.{folder}.{lang}.jsonl")
+    for path in glob.glob(f"{run_dir}/align/*/s*/DONE.json"):
+        arm, s = path.split(os.sep)[-3], seed_of(path)
+        extras["budget"][f"{arm}/s{s}"] = load_json(path).get("budget") or {}
     extras["geometry"] = {a: {k: float(np.mean([g[k] for g in v])) for k in ("align", "uniform")}
                           for a, v in extras["geometry"].items()}
+    extras["na"] = {f"{a}|{d}": sorted(v) for (a, d), v in extras["na"].items()}
     return rows, units, extras
 
 
@@ -131,9 +144,47 @@ def table(rows):
     return t
 
 
-def lang_mean(per_lang, exclude_en=True, langs=None):
+def lang_mean(per_lang, exclude_en=True, langs=None, strict=False):
+    """Unweighted mean over languages. strict: None unless EVERY language of `langs` has a value (an arm is never
+    averaged over a smaller language set than the others)."""
+    if strict and langs is not None and any(l not in per_lang for l in langs if not (exclude_en and l == "en")):
+        return None
     vals = [v for l, v in per_lang.items() if (not exclude_en or l != "en") and (langs is None or l in langs)]
     return float(np.mean(vals)) if vals else None
+
+
+def alignment_languages(run_dir):
+    """ISO codes of the shared alignment set (protocol.json written by run_plan.py, else an align config)."""
+    from otmoe.xtreme.languages import FLORES_TO_ISO
+
+    path = os.path.join(run_dir, "protocol.json") if run_dir else None
+    langs = None
+    if path and os.path.exists(path):
+        langs = load_json(path).get("align_languages")
+    if langs is None and run_dir:
+        import yaml
+
+        for cfg in glob.glob(f"{run_dir}/align/*/s*/config.yaml"):
+            with open(cfg, encoding="utf-8") as f:
+                aset = (yaml.safe_load(f) or {}).get("align_set")
+            man = os.path.splitext(aset)[0] + ".manifest.json" if aset else None
+            if man and os.path.exists(man):
+                langs = load_json(man)["languages"]
+                break
+    if langs is None:
+        return None
+    return {FLORES_TO_ISO.get(l, l) for l in langs}
+
+
+def declared_languages(rows, align_iso):
+    """Pre-declared language set of every dataset (fixed by rule, not by results): its test languages that are
+    in the alignment set, English excluded. Languages outside it are reported separately ('unseen')."""
+    by_ds = defaultdict(set)
+    for r in rows:
+        if r["stage"] in ("represent", "xtreme", "zeroshot") and r["lang"] != "en":
+            by_ds[r["dataset"]].add(r["lang"])
+    return {ds: (ls if align_iso is None else ls & align_iso) for ds, ls in by_ds.items()}, \
+        {ds: (set() if align_iso is None else ls - align_iso) for ds, ls in by_ds.items()}
 
 
 def seed_stats(per_seed, **kw):
@@ -171,32 +222,60 @@ def score_from(kind, sums_or_means):
     return 100.0 * s[..., 0]                      # every per-example unit (correct, f1) is in [0, 1]
 
 
-def paired_bootstrap(units, a, b, seed, dataset, langs, n_boot=1000, rng_seed=0):
-    """One-sided p-value of score(a) <= score(b) and the observed difference (language-averaged)."""
+def paired_bootstrap(units, a, b, seeds, dataset, langs, n_boot=1000, rng_seed=0):
+    """Delta = score(a) - score(b) on `dataset`, averaged over languages, then over ALL `seeds` shared by both arms.
+
+    Hierarchical paired bootstrap: each resample draws the seeds with replacement (when there are > 1, so seed
+    variance enters the interval) and, per language, the test items with replacement; the same item indices are
+    used for both arms and every seed (paired). Only languages present for both arms in every seed are used, and an
+    item is kept only if it is valid for both arms in every seed, so all seeds compare the same set.
+    Returns {diff, p (one-sided, P(Delta* <= 0)), ci95, per_seed, seeds, n_langs} or None."""
     rng = np.random.default_rng(rng_seed)
-    diffs_obs, boot = [], np.zeros(n_boot)
-    used = 0
+    seeds = list(seeds)
+    raw = {}
     for lang in langs:
-        pa, pb = units.get((a, seed, dataset, lang)), units.get((b, seed, dataset, lang))
-        if not pa or not pb or not os.path.exists(pa) or not os.path.exists(pb):
+        per = []
+        for s in seeds:
+            pa, pb = units.get((a, s, dataset, lang)), units.get((b, s, dataset, lang))
+            if not pa or not pb or not os.path.exists(pa) or not os.path.exists(pb):
+                break
+            ua, ub = read_units(pa), read_units(pb)
+            if len(ua) != len(ub) or not ua:
+                break
+            ka, ma = unit_matrix(ua)
+            _, mb = unit_matrix(ub)
+            per.append((ka, ma, mb))
+        if len(per) == len(seeds) and len({p_[1].shape for p_ in per}) == 1:
+            raw[lang] = per
+    if not raw:
+        return None
+    S = len(seeds)
+    obs = np.zeros(S)
+    boot = np.zeros((S, n_boot))
+    for lang, per in raw.items():
+        keep = np.ones(len(per[0][1]), dtype=bool)
+        for _, ma, mb in per:
+            keep &= ~(np.isnan(ma).any(1) | np.isnan(mb).any(1))
+        n = int(keep.sum())
+        if n == 0:
             continue
-        ua, ub = read_units(pa), read_units(pb)
-        if len(ua) != len(ub) or not ua:
-            continue
-        ka, ma = unit_matrix(ua)
-        _, mb = unit_matrix(ub)
-        keep = ~(np.isnan(ma).any(1) | np.isnan(mb).any(1))
-        ma, mb = ma[keep], mb[keep]
-        n = len(ma)
-        agg = (lambda m, axis: m.sum(axis)) if ka in ("ner", "pos") else (lambda m, axis: m.mean(axis))
-        diffs_obs.append(score_from(ka, agg(ma, 0)) - score_from(ka, agg(mb, 0)))
         idx = rng.integers(0, n, size=(n_boot, n))
-        boot += score_from(ka, agg(ma[idx], 1)) - score_from(ka, agg(mb[idx], 1))
-        used += 1
-    if not used:
-        return None, None
-    boot /= used
-    return float(np.mean(diffs_obs)), float((np.sum(boot <= 0) + 1) / (n_boot + 1))
+        for si, (ka, ma, mb) in enumerate(per):
+            ma, mb = ma[keep], mb[keep]
+            agg = (lambda m, axis: m.sum(axis)) if ka in ("ner", "pos") else (lambda m, axis: m.mean(axis))
+            obs[si] += score_from(ka, agg(ma, 0)) - score_from(ka, agg(mb, 0))
+            boot[si] += score_from(ka, agg(ma[idx], 1)) - score_from(ka, agg(mb[idx], 1))
+    L = len(raw)
+    obs, boot = obs / L, boot / L
+    if S > 1:
+        draw = rng.integers(0, S, size=(n_boot, S))
+        dist = boot[draw, np.arange(n_boot)[:, None]].mean(1)
+    else:
+        dist = boot[0]
+    lo, hi = np.percentile(dist, [2.5, 97.5])
+    return {"diff": float(obs.mean()), "p": float((np.sum(dist <= 0) + 1) / (n_boot + 1)),
+            "ci95": [float(lo), float(hi)], "per_seed": {str(s): float(v) for s, v in zip(seeds, obs)},
+            "seeds": seeds, "n_langs": L}
 
 
 # ------------------------------------------------------------------------------------------ analysis
@@ -213,12 +292,21 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
     t = table(rows)
     arms = arm_sort({r["arm"] for r in rows})
     summary = {}
+    align_iso = alignment_languages(run_dir)
+    declared, unseen = declared_languages(rows, align_iso)
+    summary["declared_languages"] = {d: sorted(v) for d, v in declared.items()}
+    summary["unseen_languages"] = {d: sorted(v) for d, v in unseen.items() if v}
+    summary["not_applicable"] = extras.get("na", {})
+    summary["align_budget"] = extras.get("budget", {})
+
+    def agg(stage, ds, metric, arm, **kw):
+        return seed_stats(t[(stage, ds, metric)].get(arm, {}), langs=declared.get(ds), strict=True, **kw)
 
     # -- representation
     rep = {}
     for arm in arms:
-        rep[arm] = {"tatoeba": seed_stats(t[("represent", "tatoeba", "accuracy")].get(arm, {}))[:2],
-                    "bucc": seed_stats(t[("represent", "bucc", "accuracy")].get(arm, {}))[:2],
+        rep[arm] = {"tatoeba": agg("represent", "tatoeba", "accuracy", arm)[:2],
+                    "bucc": agg("represent", "bucc", "accuracy", arm)[:2],
                     "routing_hjs": seed_stats(t[("represent", "routing_hjs", "hjs")].get(arm, {}))[:2]}
     summary["representation"] = rep
 
@@ -228,7 +316,7 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
         per = {}
         for ds, (cat, metric) in XTREME.items():
             stage = "represent" if cat == "retrieval" else "xtreme"
-            per[ds] = seed_stats(t[(stage, ds, metric)].get(arm, {}))[:2]
+            per[ds] = agg(stage, ds, metric, arm)[:2]
         cats = defaultdict(list)
         for ds, (cat, _) in XTREME.items():
             if per[ds][0] is not None:
@@ -248,7 +336,7 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
     # -- zero-shot
     zs = {}
     for arm in arms:
-        zs[arm] = {b: seed_stats(t[("zeroshot", b, "accuracy")].get(arm, {}))[:2] for b in ZS}
+        zs[arm] = {b: agg("zeroshot", b, "accuracy", arm)[:2] for b in ZS}
         zs[arm]["mmlu_en"] = seed_stats(t[("zeroshot", "mmlu_en", "accuracy")].get(arm, {}), exclude_en=False)[:2]
         vals = [zs[arm][b][0] for b in ZS]
         zs[arm]["avg"] = (float(np.mean(vals)), None) if all(v is not None for v in vals) else (None, None)
@@ -259,8 +347,8 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
     for r in rows:
         seeds_of[r["arm"]].add(r["seed"])
 
-    def langs_of(ds):
-        return sorted({lang for (a, s, d, lang) in units if d == ds and lang != "en"})
+    def langs_of(ds):   # bootstrap over the declared language set only, like the scores
+        return sorted(declared.get(ds, set()))
 
     datasets = [(d, "xtreme" if XTREME[d][0] != "retrieval" else "represent") for d in XTREME] + [(b, "zeroshot") for b in ZS]
     sig = defaultdict(dict)
@@ -274,9 +362,9 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
                 continue
             common = sorted(seeds_of[arm] & seeds_of["none"])
             if common:
-                d, p = paired_bootstrap(units, arm, "none", common[0], ds, langs_of(ds), n_boot)
-                if d is not None:
-                    sig[ds][f"{arm}_vs_none"] = {"diff": d, "p": p}
+                res = paired_bootstrap(units, arm, "none", common, ds, langs_of(ds), n_boot)
+                if res is not None:
+                    sig[ds][f"{arm}_vs_none"] = res
         if MAIN in arms:
             scored = [(xt.get(a, {}).get(ds, (None,))[0] if ds in XTREME else zs.get(a, {}).get(ds, (None,))[0], a)
                       for a in baselines]
@@ -285,9 +373,17 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
                 best = max(scored)[1]
                 common = sorted(seeds_of[MAIN] & seeds_of[best])
                 if common:
-                    d, p = paired_bootstrap(units, MAIN, best, common[0], ds, langs_of(ds), n_boot)
-                    if d is not None:
-                        sig[ds]["main_vs_best_baseline"] = {"baseline": best, "diff": d, "p": p}
+                    res = paired_bootstrap(units, MAIN, best, common, ds, langs_of(ds), n_boot)
+                    if res is not None:
+                        sig[ds]["main_vs_best_baseline"] = {"baseline": best, **res,
+                                                            "non_inferior": res["ci95"][0] > -NI_MARGIN,
+                                                            "ni_margin": NI_MARGIN}
+            for abl in [x for x in arms if x in ABLATIONS or x in variants]:   # does the full method beat its ablations?
+                common = sorted(seeds_of[MAIN] & seeds_of[abl])
+                if common:
+                    res = paired_bootstrap(units, MAIN, abl, common, ds, langs_of(ds), n_boot)
+                    if res is not None:
+                        sig[ds][f"{MAIN}_vs_{abl}"] = res
     summary["significance"] = sig
 
     # -- near / far languages (routing divergence of the unaligned backbone)
@@ -309,8 +405,9 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
                 gains = []
                 for ds in FT_DATASETS:
                     metric = XTREME[ds][1]
-                    a = seed_stats(t[("xtreme", ds, metric)].get(arm, {}), langs=group)[0]
-                    b = seed_stats(t[("xtreme", ds, metric)].get("none", {}), langs=group)[0]
+                    g = group & declared.get(ds, set())
+                    a = seed_stats(t[("xtreme", ds, metric)].get(arm, {}), langs=g, strict=True)[0]
+                    b = seed_stats(t[("xtreme", ds, metric)].get("none", {}), langs=g, strict=True)[0]
                     if a is not None and b is not None:
                         gains.append(a - b)
                 out[name] = float(np.mean(gains)) if gains else None
@@ -319,6 +416,12 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
         summary["base_routing_hjs"] = base_div
 
     summary["geometry"] = extras["geometry"]
+    # per-language scores outside the declared sets (e.g. XCOPA ht/qu: no alignment data for any arm)
+    summary["unseen_scores"] = {
+        ds: {arm: {l: seed_stats({s: {l: v[l]} for s, v in t[(st, ds, m)].get(arm, {}).items() if l in v})[0]
+                   for l in sorted(ls)} for arm in arms}
+        for ds, ls in unseen.items() if ls
+        for st, m in [("zeroshot", "accuracy") if ds in ZS else ("xtreme", XTREME.get(ds, ("", "accuracy"))[1])]}
     with open(os.path.join(tab_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     write_report(summary, arms, tab_dir)
@@ -388,12 +491,48 @@ def write_report(S, arms, out_dir):
             if a in nf["gain_vs_none"]:
                 g = nf["gain_vs_none"][a]
                 L.append(f"| {ARM_LABEL.get(a, a)} | {fmt(g['near'], nd=2)} | {fmt(g['far'], nd=2)} |")
-    L.append("\n## Significance (paired bootstrap, first shared seed)\n")
-    L.append("| Dataset | Comparison | Δ | p |\n|---|---|---|---|")
+    L.append("\n## Language sets (fixed by rule before results)\n")
+    L.append("Each dataset score averages its test languages that are in the shared alignment set (English "
+             "excluded); an arm missing any of them is N/A. Languages outside the set are listed separately below.\n")
+    for ds, ls in S.get("declared_languages", {}).items():
+        L.append(f"- {ds}: {len(ls)} languages ({', '.join(ls)})")
+    if S.get("not_applicable"):
+        L.append("\n## Not applicable (intervention not applied: reported N/A, never the backbone score)\n")
+        for key, ls in sorted(S["not_applicable"].items()):
+            arm, ds = key.split("|")
+            L.append(f"- {ARM_LABEL.get(arm, arm)} / {ds}: {', '.join(ls)}")
+    if S.get("unseen_scores"):
+        L.append("\n## Languages outside the alignment set (not in the main scores)\n")
+        for ds, per in S["unseen_scores"].items():
+            ls = sorted({l for v in per.values() for l in v})
+            L.append(f"\n**{ds}**\n\n| Arm | " + " | ".join(ls) + " |\n|---|" + "---|" * len(ls))
+            for a in arms:
+                if a in per:
+                    L.append(f"| {ARM_LABEL.get(a, a)} | " + " | ".join(fmt(per[a].get(l)) for l in ls) + " |")
+    if S.get("align_budget"):
+        L.append("\n## Alignment budget actually used\n")
+        L.append("Every trained arm has the same items, order, optimizer steps and batch; compute per step differs "
+                 "by method (number of forwards, Nested-OTMoE probing and anchors), so claims are under an equal "
+                 "item/step budget, not equal FLOPs. A smaller micro-batch than configured (OOM) changes the "
+                 "alignment objective and is flagged.\n")
+        L.append("| Run | Optimizer steps | Wall-clock (h) | Min micro-batch / configured | Items skipped (OOM) | "
+                 "Deviation |\n|---|---|---|---|---|---|")
+        for run, b in sorted(S["align_budget"].items()):
+            if not b:
+                continue
+            mb = b.get("min_micro_batch_size")
+            L.append(f"| {run} | {b.get('optimizer_steps')} | {fmt(b.get('wall_clock_hours'), nd=2)} | "
+                     f"{fmt(mb, nd=1)} / {b.get('configured_micro_batch_size')} | {b.get('items_skipped_oom')} | "
+                     f"{'**yes**' if b.get('protocol_deviation') else 'no'} |")
+    L.append("\n## Significance (hierarchical paired bootstrap over every shared seed and the test items)\n")
+    L.append("| Dataset | Comparison | Δ (seed mean) | 95% CI | p (one-sided) | Δ per seed |\n|---|---|---|---|---|---|")
     for ds, comps in S["significance"].items():
         for name, v in comps.items():
             label = f"{MAIN} vs {v['baseline']}" if name == "main_vs_best_baseline" else name.replace("_vs_", " vs ")
-            L.append(f"| {ds} | {label} | {v['diff']:+.2f} | {v['p']:.3f} |")
+            per = ", ".join(f"s{k}: {x:+.2f}" for k, x in v["per_seed"].items())
+            ni = f" (non-inferior at δ={v['ni_margin']}: {'yes' if v['non_inferior'] else 'NO'})" if "non_inferior" in v else ""
+            L.append(f"| {ds} | {label}{ni} | {v['diff']:+.2f} | [{v['ci95'][0]:+.2f}, {v['ci95'][1]:+.2f}] | "
+                     f"{v['p']:.3f} | {per} |")
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
 

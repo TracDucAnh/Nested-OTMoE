@@ -11,7 +11,9 @@ Layout: data/xtreme/<task>/<split>.<lang>.jsonl
     xquad, mlqa        same                                          test.<l>
     tydiqa             same                                          train.en, dev.en, test.<l>   (GoldP)
     tatoeba, bucc      {"src", "tgt"} (tgt = English)                test.<l>
-    xcopa, xstorycloze {"context", "question", "choices", "label"}   test.<l>, xcopa also dev.<l> (validation)
+    xcopa, xstorycloze {"context", "question", "choices", "label"}   test.<l>, xcopa also dev.<l> (validation),
+                                                                    xstorycloze also train.en (Router Steering
+                                                                    prompts only: never the test split)
 Sources: google/xtreme (parquet), facebook/xnli (English MNLI train), cambridgeltl/xcopa, juletxara/xstory_cloze.
 No benchmark built on FLORES-200 is used (FLORES is part of the alignment data).
 """
@@ -139,11 +141,14 @@ def prep_zeroshot(out):
             write(out, "xcopa", name, lang, ({"context": e["premise"], "question": e["question"],
                                               "choices": [e["choice1"], e["choice2"]], "label": int(e["label"])}
                                              for e in load(lang, split, "cambridgeltl/xcopa")))
+    def story(e):
+        return {"context": " ".join(e[f"input_sentence_{i}"] for i in range(1, 5)), "question": None,
+                "choices": [e["sentence_quiz1"], e["sentence_quiz2"]], "label": int(e["answer_right_ending"]) - 1}
+
     for lang in XSTORY_LANGS:
-        write(out, "xstorycloze", "test", lang, (
-            {"context": " ".join(e[f"input_sentence_{i}"] for i in range(1, 5)), "question": None,
-             "choices": [e["sentence_quiz1"], e["sentence_quiz2"]], "label": int(e["answer_right_ending"]) - 1}
-            for e in load(lang, "eval", "juletxara/xstory_cloze")))
+        write(out, "xstorycloze", "test", lang, (story(e) for e in load(lang, "eval", "juletxara/xstory_cloze")))
+    # English train split (360 stories, disjoint from eval): task prompts for Router Steering's expert identification
+    write(out, "xstorycloze", "train", "en", (story(e) for e in load("en", "train", "juletxara/xstory_cloze")))
 
 
 TASKS = {

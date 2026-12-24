@@ -46,6 +46,14 @@ def _loss(model: HeadModel, feats, pad_id, device):
     return loss, {"loss": loss.detach()}
 
 
+def _loss_weight(kind: str):
+    """Denominator of the loss of a chunk, so OOM-split accumulation equals the full-batch loss exactly:
+    labelled tokens for token classification (mean over tokens), examples otherwise (mean over examples)."""
+    if kind == "tokcls":
+        return lambda chunk: sum(sum(1 for y in f["labels"] if y != -100) for f in chunk)
+    return len
+
+
 def length_grouped_batches(lengths: List[int], bs: int, rng: random.Random, mega: int = 50,
                            group: bool = True) -> List[List[int]]:
     """Indices of one epoch split into batches of `bs` (the last may be shorter); see the module docstring."""
@@ -91,7 +99,8 @@ def train(model: HeadModel, train_feats: List[dict], dev_eval, cfg: dict, pad_id
         for s, idx in enumerate(bar):
             batch = [train_feats[i] for i in idx]
             m = accumulate_with_oom_retry(batch, mbs, params,
-                                          lambda chunk: _loss(model, chunk, pad_id, device), ("loss",))
+                                          lambda chunk: _loss(model, chunk, pad_id, device), ("loss",),
+                                          weight_fn=_loss_weight(model.kind))
             if 0 < m["micro_batch_size"] < min(mbs, len(batch)):   # OOM happened: keep the smaller size
                 mbs = int(m["micro_batch_size"])
                 logger.warning(f"micro-batch lowered to {mbs} for the rest of the run")

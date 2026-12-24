@@ -26,7 +26,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from otmoe.data.parallel import canonical_lang, load_nway_records, load_probe_texts, source_paths
+from otmoe.data.parallel import canonical_lang, load_nway_records, load_probe_texts, probe_texts_from_records, source_paths
 from otmoe.data.sampler import BalancedStreamPlan
 from otmoe.methods.nested_otmoe.macro import MacroConfig, Mixture, macro_stage
 from otmoe.methods.nested_otmoe.ot import diagonal_log_prior, entropic_ot, uniform_marginals
@@ -109,9 +109,12 @@ def macro_config(args) -> MacroConfig:
 
 
 def discover_mixture(model, decoder, lm_head, tokenizer, gates, ot_layers: Sequence[int], languages: Sequence[str],
-                     args, info: DistInfo, n_probe: int, cost: Optional[torch.Tensor] = None):
-    """Stage 0 (sharded over ranks) + Stage 1. Returns (probe, cost, mixture), identical on every rank."""
-    texts = load_probe_texts(args.align_data_dir, args.probe_source, languages, n_probe, args.seed)
+                     args, info: DistInfo, n_probe: int, cost: Optional[torch.Tensor] = None,
+                     records: Optional[Sequence[Dict[str, str]]] = None):
+    """Stage 0 (sharded over ranks) + Stage 1. Returns (probe, cost, mixture), identical on every rank.
+    `records` (clean protocol: the shared alignment set) replaces the probe source on disk."""
+    texts = probe_texts_from_records(records, languages, n_probe, args.seed) if records is not None else \
+        load_probe_texts(args.align_data_dir, args.probe_source, languages, n_probe, args.seed)
     mine = {l: texts[l] for i, l in enumerate(texts) if i % info.world_size == info.rank}
     centroids = cost is None and args.expert_repr == "centroid"
     part = probe_languages(model, decoder, lm_head, tokenizer, gates, ot_layers, mine, info.device,
@@ -152,8 +155,17 @@ class NestedOTMoEObjective(AlignObjective):
         self.mixture_dir = os.path.join(ctx.output_dir, "mixture")
         os.makedirs(self.mixture_dir, exist_ok=True)
 
-        # Stage 0/1
-        if a.mixture_path:
+        # Stage 0/1. The mixture is a property of the BACKBONE: discovery runs with the adapter disabled (identical
+        # to a fresh run, where LoRA B = 0), and a resumed run reloads the mixture it trained with instead of
+        # re-discovering it on the half-trained model.
+        resumed = self._resumed_mixture()
+        if resumed:
+            self.mixture = Mixture.load(resumed)
+            self.cost = expert_cost(ctx.gates, self.ot_layers, "router") if a.expert_repr == "router" else None
+            if self.cost is None:
+                _, self.cost, _ = self._discover(a.probe_samples)
+            logger.info(f"resume: reusing the anchor mixture of the interrupted run ({resumed})")
+        elif a.mixture_path:
             self.mixture = Mixture.load(a.mixture_path)
             self.cost = expert_cost(ctx.gates, self.ot_layers, "router") if a.expert_repr == "router" else None
             if self.cost is None:
@@ -164,7 +176,8 @@ class NestedOTMoEObjective(AlignObjective):
             logger.info(f"loaded mixture from {a.mixture_path}")
         else:
             _, self.cost, self.mixture = self._discover(a.probe_samples)
-        self._save_mixture("initial")
+        if not resumed:
+            self._save_mixture("initial")
         self.cost_dev = self.cost.to(ctx.dist.device)
 
         if self.shared is not None:
@@ -218,11 +231,36 @@ class NestedOTMoEObjective(AlignObjective):
             return {x: 1.0 / len(xs) for x in xs}
         return self.mixture.anchors_for(t, rec.keys())
 
-    def _discover(self, n_probe: int):
+    def _discover(self, n_probe: int, base: bool = True):
+        """base=True: on the backbone alone (adapter disabled); base=False: on the current model (--refresh_every)."""
         c = self.ctx
         cost = getattr(self, "cost", None)
-        return discover_mixture(c.model, c.decoder, c.lm_head, c.tokenizer, c.gates, self.ot_layers, self.languages,
-                                self.args, self.info, n_probe, cost)
+        off = c.model.disable_adapter() if base and hasattr(c.model, "disable_adapter") else contextlib.nullcontext()
+        with off:
+            return discover_mixture(c.model, c.decoder, c.lm_head, c.tokenizer, c.gates, self.ot_layers,
+                                    self.languages, self.args, self.info, n_probe, cost,
+                                    self.shared["records"] if self.shared is not None else None)
+
+    def _resumed_mixture(self) -> Optional[str]:
+        """Mixture file in force at the checkpoint a resumed run starts from (None if not resuming)."""
+        from otmoe.training.trainer import find_resume_checkpoint
+
+        a = self.args
+        ckpt = find_resume_checkpoint(self.ctx.output_dir, getattr(a, "resume_from_checkpoint", None))
+        init = os.path.join(self.mixture_dir, "mixture_initial.json")
+        if not ckpt or not os.path.exists(init):
+            return None
+        if not a.refresh_every:
+            return init
+        state = torch.load(os.path.join(ckpt, "trainer_state.pt"), map_location="cpu", weights_only=False)
+        step = int(state["global_step"])
+        best, path = 0, init
+        for name in os.listdir(self.mixture_dir):
+            if name.startswith("mixture_step") and name.endswith(".json"):
+                k = int(name[len("mixture_step"):-5])
+                if best < k <= step:
+                    best, path = k, os.path.join(self.mixture_dir, name)
+        return path
 
     def _save_mixture(self, tag: str) -> None:
         if self.info.is_main:
@@ -237,7 +275,7 @@ class NestedOTMoEObjective(AlignObjective):
 
     def after_step(self, global_step: int) -> None:
         if self.args.refresh_every and global_step % self.args.refresh_every == 0:
-            _, _, self.mixture = self._discover(self.args.refresh_probe_samples)
+            _, _, self.mixture = self._discover(self.args.refresh_probe_samples, base=False)
             self._save_mixture(f"step{global_step}")
             logger.info(f"[step {global_step}] mixture refreshed")
 

@@ -71,8 +71,12 @@ def make_xtreme(root: str) -> str:
             _jsonl(f"{x}/xcopa/{split}.{ISO[l]}.jsonl",
                    [{"context": _sentence(l, rng), "question": ("cause", "effect")[i % 2],
                      "choices": [_sentence(l, rng, 4), _sentence(l, rng, 4)], "label": i % 2} for i in range(8)])
-    for l in ("eng_Latn", "zho_Hans"):
-        _jsonl(f"{x}/xstorycloze/test.{ISO[l]}.jsonl",
+    # a test language outside the alignment set (like XCOPA ht/qu): reported apart, INCLINE N/A there
+    _jsonl(f"{x}/xcopa/test.ht.jsonl", [{"context": _sentence("eng_Latn", rng), "question": ("cause", "effect")[i % 2],
+                                        "choices": [_sentence("eng_Latn", rng, 4), _sentence("eng_Latn", rng, 4)],
+                                        "label": i % 2} for i in range(8)])
+    for l, split in (("eng_Latn", "test"), ("zho_Hans", "test"), ("eng_Latn", "train")):
+        _jsonl(f"{x}/xstorycloze/{split}.{ISO[l]}.jsonl",
                [{"context": _sentence(l, rng, 12), "question": None,
                  "choices": [_sentence(l, rng, 4), _sentence(l, rng, 4)], "label": i % 2} for i in range(8)])
     mm = os.path.join(root, "mmmlu", "DE_DE")
@@ -80,9 +84,10 @@ def make_xtreme(root: str) -> str:
     with open(os.path.join(mm, "test.json"), "w", encoding="utf-8") as f:
         json.dump([{"Question": _sentence("deu_Latn", rng, 6), "A": "a", "B": "b", "C": "c", "D": "d",
                     "Answer": "ABCD"[i % 4], "Subject": "biology"} for i in range(8)], f)
-    with open(os.path.join(root, "mmlu_en.json"), "w", encoding="utf-8") as f:
-        json.dump([{"question": _sentence("eng_Latn", rng, 6), "choices": ["a", "b", "c", "d"], "answer": i % 4,
-                    "subject": "biology"} for i in range(8)], f)
+    for name in ("mmlu_en.json", "mmlu_en_dev.json"):
+        with open(os.path.join(root, name), "w", encoding="utf-8") as f:
+            json.dump([{"question": _sentence("eng_Latn", rng, 6), "choices": ["a", "b", "c", "d"], "answer": i % 4,
+                        "subject": "biology"} for i in range(8)], f)
     return x
 
 

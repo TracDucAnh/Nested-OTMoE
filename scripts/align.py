@@ -45,6 +45,35 @@ def ensure_on_hub(args):
     return None
 
 
+def budget_record(args) -> dict:
+    """What the run actually did, from diagnostics/train_log.jsonl: optimizer steps, wall-clock, and protocol
+    deviations caused by OOM (the alignment micro-batch is part of the objective: in-batch negatives, per-micro-
+    batch means), so the analysis can flag them."""
+    path = os.path.join(args.output_dir, "diagnostics", "train_log.jsonl")
+    rec = {"configured_micro_batch_size": args.align_micro_batch_size, "optimizer_steps": 0,
+           "min_micro_batch_size": None, "steps_below_configured_micro_batch": 0, "items_skipped_oom": 0,
+           "wall_clock_hours": None}
+    if not os.path.exists(path):
+        return rec
+    times = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            rec["optimizer_steps"] += 1
+            times.append(r.get("time"))
+            mb = r.get("micro_batch_size")
+            if mb:   # mean over ranks (the trainer all-reduces metrics): any rank that cut lowers it
+                rec["min_micro_batch_size"] = mb if rec["min_micro_batch_size"] is None else min(rec["min_micro_batch_size"], mb)
+                if mb < min(args.align_micro_batch_size, args.align_batch_size) - 1e-6:
+                    rec["steps_below_configured_micro_batch"] += 1
+            rec["items_skipped_oom"] += int(round(r.get("n_skipped") or 0))
+    times = [t for t in times if t]
+    if len(times) > 1:
+        rec["wall_clock_hours"] = round((max(times) - min(times)) / 3600, 3)
+    rec["protocol_deviation"] = rec["steps_below_configured_micro_batch"] > 0 or rec["items_skipped_oom"] > 0
+    return rec
+
+
 def main(argv=None):
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--method", choices=ALIGN_METHODS, required=True)
@@ -72,7 +101,8 @@ def main(argv=None):
         done = {"method": method, "model": args.model_name_or_path, "seed": args.seed,
                 "adapter_local": os.path.join(args.output_dir, "final"),
                 "adapter_hub": hub,
-                "alignment_set_sha256_16": manifest["sha256_16"]}
+                "alignment_set_sha256_16": manifest["sha256_16"],
+                "budget": budget_record(args)}
         with open(os.path.join(args.output_dir, "DONE.json"), "w", encoding="utf-8") as f:
             json.dump(done, f, indent=2)
 

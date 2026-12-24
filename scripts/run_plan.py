@@ -93,6 +93,13 @@ def main(argv=None):
         arms.update({k: v["method"] for k, v in trained_arms(plan).items()})
         with open(path, "w") as f:
             json.dump(arms, f, indent=1)
+        man = os.path.splitext(plan["align_set"])[0] + ".manifest.json"
+        if os.path.exists(man):   # language set of the shared alignment set: declared language sets of the analysis
+            with open(man) as f:
+                m = json.load(f)
+            with open(os.path.join(plan["run_dir"], "protocol.json"), "w") as f:
+                json.dump({"align_set": plan["align_set"], "sha256_16": m.get("sha256_16"),
+                           "align_languages": m["languages"]}, f, indent=1)
     log_dir = os.path.join(plan["run_dir"], "logs")
     print(f"plan {a.plan}: {len(jobs)} jobs, GPUs {gpus}, {plan['slots_per_gpu']} slot(s)/GPU, seeds {plan['seeds']}")
     t0 = time.time()

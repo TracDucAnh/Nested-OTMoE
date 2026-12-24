@@ -31,6 +31,25 @@ from otmoe.zeroshot import build_benchmarks, score_items, subsample  # noqa: E40
 logger = get_logger("eval_zeroshot")
 
 
+def steering_prompts(benches, mmlu_dev: str, seed: int, n: int = 500):
+    """English task prompts for Router Steering: XStoryCloze train (en) + MMLU validation; disjoint from test."""
+    src = {"xstorycloze/train.en": lambda: benches["xstorycloze"].items("en", "train"),
+           "mmlu/validation": lambda: benches["mmlu_en"].items("en", mmlu_dev)}
+    prompts = []
+    for name, fn in src.items():
+        try:
+            prompts += [it["prompt"] for it in subsample(fn(), n, seed)]
+        except FileNotFoundError as e:
+            raise SystemExit(f"Router Steering needs the {name} split ({e}); run scripts/data/prepare_xtreme.py "
+                             "--tasks zeroshot (it is never replaced by the test split)")
+    test = {it["prompt"] for b in ("xstorycloze", "mmlu_en") for l in benches[b].languages()
+            if b == "mmlu_en" or l == "en" for it in benches[b].items(l)}
+    kept = [p_ for p_ in prompts if p_ not in test]
+    if len(kept) < len(prompts):
+        logger.warning(f"Router Steering: dropped {len(prompts) - len(kept)} prompts that also occur in a test split")
+    return kept
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="ibm-granite/granite-3.1-3b-a800m-base")
@@ -41,6 +60,8 @@ def main(argv=None):
     p.add_argument("--xtreme_dir", default="data/xtreme")
     p.add_argument("--mmmlu_dir", default="data/downstream/mmmlu")
     p.add_argument("--mmlu_en", default="data/english_task/mmlu/test.json")
+    p.add_argument("--mmlu_en_dev", default="data/english_task/mmlu/validation.json",
+                   help="MMLU validation split: Router Steering task prompts (never the test split)")
     p.add_argument("--max_per_lang", type=json.loads, default={"mmmlu": 2000, "mmlu_en": 2000},
                    help='JSON {benchmark: n}; seeded subsample, identical for every arm')
     p.add_argument("--subsample_seed", type=int, default=0, help="fixed across arms AND training seeds")
@@ -82,9 +103,9 @@ def main(argv=None):
         from otmoe.methods.router_steering import MoERouterController
 
         controller = MoERouterController(lm)
-        # task-specific experts: English prompts of the zero-shot task formats vs generic English sentences
-        en_prompts = [it["prompt"] for b in ("xstorycloze", "mmlu_en")
-                      for it in subsample(benches[b].items("en"), 500, a.subsample_seed)]
+        # task-specific experts: English prompts of the zero-shot task formats (TRAIN / VALIDATION splits only,
+        # so no evaluated item is seen at selection time) vs generic English sentences of the alignment set
+        en_prompts = steering_prompts(benches, a.mmlu_en_dev, a.subsample_seed)
         delta = controller.compute_delta(tok, en_prompts, generic_english(align_set),
                                          steering_args(STEERING_GRID[0], band), device)
 

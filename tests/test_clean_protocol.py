@@ -27,8 +27,8 @@ def clean(tiny, tmp_path_factory):
                               ["eng_Latn", "deu_Latn", "fra_Latn", "vie_Latn", "zho_Hans"], 6, 42)
     align_set = str(root / "align_set.json")
     save_alignment_set(obj, align_set)
-    # Nested-OTMoE probes unlabeled sentences of align_data_dir; config keys unknown to other arms are ignored
-    (root / "align.yaml").write_text(ALIGN_CONFIG + f"align_data_dir: {os.path.join(data, 'processed_alignment')}\n")
+    # no align_data_dir: Nested-OTMoE must probe the shared alignment set only (same data as every arm)
+    (root / "align.yaml").write_text(ALIGN_CONFIG + "align_data_dir: /nonexistent\n")
     (root / "ft.yaml").write_text(FT_CONFIG)
     return {"root": str(root), "model": tiny["model"], "data": data, "align_set": align_set,
             "xtreme": make_xtreme(str(root)), "granite": make_tiny_granite(str(root / "granite"), tiny["model"]),
@@ -58,6 +58,24 @@ def test_alignment_set_is_shared_and_deterministic(clean, tiny):
 @pytest.mark.parametrize("method", ["cpt", "midalign", "afp", "sara", "hidden_ot", "nested_otmoe", "nested_otmoe_en"])
 def test_every_alignment_arm_runs(clean, method):
     _align(clean, method, clean["model"], os.path.join(clean["root"], "align", method))
+
+
+def test_nested_resume_keeps_the_anchor_mixture(clean):
+    """A resumed Nested-OTMoE run reuses the mixture it trained with (no re-discovery on the half-trained model)."""
+    import align
+
+    out = os.path.join(clean["root"], "align", "nested_resume")
+    args = ["--config", clean["align_cfg"], "--method", "nested_otmoe", "--model_name_or_path", clean["model"],
+            "--align_set", clean["align_set"], "--output_dir", out, "--device", "cpu",
+            "--resume_from_checkpoint", "auto"]
+    align.main(args)
+    init = os.path.join(out, "mixture", "mixture_initial.json")
+    before = (os.path.getmtime(init), open(init).read())
+    os.remove(os.path.join(out, "DONE.json"))
+    align.main(args)                                   # resumes from the last checkpoint
+    assert (os.path.getmtime(init), open(init).read()) == before
+    budget = json.load(open(os.path.join(out, "DONE.json")))["budget"]
+    assert budget["protocol_deviation"] is False and budget["configured_micro_batch_size"] == 2
 
 
 def test_granite_fused_experts_align_and_finetune(clean):
@@ -90,7 +108,8 @@ def test_full_plan_on_cpu(clean):
     run = os.path.join(clean["root"], "run")
     x = clean["xtreme"]
     zs = ["--xtreme_dir", x, "--mmmlu_dir", os.path.join(clean["root"], "mmmlu"),
-          "--mmlu_en", os.path.join(clean["root"], "mmlu_en.json"), "--dtype", "float32", "--batch_size", "4"]
+          "--mmlu_en", os.path.join(clean["root"], "mmlu_en.json"),
+          "--mmlu_en_dev", os.path.join(clean["root"], "mmlu_en_dev.json"), "--dtype", "float32", "--batch_size", "4"]
     plan = {"tag": "tiny", "model": clean["model"], "run_dir": run, "seeds": [42], "gpus": [0], "slots_per_gpu": 4,
             "align_gpus": 1, "align_global_batch": 4, "align_config": clean["align_cfg"],
             "finetune_config": clean["ft_cfg"], "align_set": clean["align_set"], "hub": {"namespace": None},
@@ -126,6 +145,14 @@ def test_full_plan_on_cpu(clean):
     assert summary["xtreme"]["incline"]["xnli"][0] is not None
     assert summary["xtreme"]["incline"]["udpos"][0] is None            # not applicable (last-token method)
     assert summary["zeroshot"]["router_steering"]["xcopa"][0] is not None
+    # pre-declared language sets: XCOPA ht is outside the alignment set -> not in the main score, reported apart
+    assert summary["declared_languages"]["xcopa"] == ["vi", "zh"] and summary["unseen_languages"]["xcopa"] == ["ht"]
+    assert "ht" in summary["not_applicable"]["incline|xcopa"]          # INCLINE not applied -> N/A, not backbone
+    assert summary["unseen_scores"]["xcopa"]["incline"]["ht"] is None
+    assert summary["unseen_scores"]["xcopa"]["nested_otmoe"]["ht"] is not None
+    assert summary["align_budget"]["nested_otmoe/s42"]["optimizer_steps"] > 0
+    sig = summary["significance"]["xnli"]["nested_otmoe_vs_none"]
+    assert set(sig) >= {"diff", "p", "ci95", "per_seed", "seeds"}
     assert summary["representation"]["midalign"]["tatoeba"][0] is not None
     assert "xnli" in summary["significance"]
     for f in ("README.md", "tables/report.md", "tables/tables.tex", "tables/results_tidy.csv",
@@ -167,6 +194,7 @@ def test_batch_knobs_and_sticky_oom(monkeypatch):
     model = torch.nn.Module()
     model.w = torch.nn.Parameter(torch.zeros(1))
     model.head = torch.nn.Linear(1, 1)
+    model.kind = "seqcls"
     model.trainable_state = lambda: {}
     model.load_trainable_state = lambda s: None
     calls = []

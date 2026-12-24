@@ -77,8 +77,11 @@ Mỗi job (align, fine-tune, đánh giá) chạy trên **một** GPU 80 GB. Batc
 - **Batch hiệu dụng** (thuộc protocol, không đổi): align 64 item/bước (micro-batch 32 = số negative trong batch);
   fine-tune 64 ví dụ/bước, LR LoRA 2e-4 (XTREME gốc dùng 32 với full fine-tune; LoRA với batch 64 và LR nhân
   tuyến tính giúp giảm một nửa số bước).
-- **Micro-batch / batch đánh giá** (chỉ ảnh hưởng bộ nhớ và tốc độ, không ảnh hưởng kết quả). Đây là thứ
-  `batch_scale` điều chỉnh:
+- **Micro-batch / batch đánh giá**: thứ `batch_scale` điều chỉnh. Với fine-tune và đánh giá, đây là núm bộ nhớ
+  thuần: gradient tích luỹ có trọng số đúng bằng mẫu số của loss (số token có nhãn với POS/NER, số ví dụ với
+  task khác), nên kết quả bằng đúng batch đầy đủ với mọi micro-batch. Riêng **align** không đổi theo
+  `batch_scale`: micro-batch 32 là một phần của hàm mục tiêu (negative trong batch, trung bình theo từng
+  micro-batch).
 
 | Job | `batch_scale` = 1 (3B) | 0.5 (8B, 14B) |
 |---|---|---|
@@ -91,9 +94,11 @@ Mỗi job (align, fine-tune, đánh giá) chạy trên **một** GPU 80 GB. Batc
 Các cơ chế tiết kiệm thời gian đã bật sẵn:
 - **Gom batch theo độ dài** (`group_by_length`, như HF Trainer): ít padding hơn nhiều so với batch ngẫu nhiên.
 - **Early stopping** theo English dev (patience 2, POS/NER 3).
-- **OOM chỉ tốn một bước**: micro-batch bị OOM được giảm một nửa, bước đó làm lại với gradient tích luỹ chính
-  xác, và kích thước mới **được giữ** cho phần còn lại của job, nên không OOM lặp lại ở mỗi bước. Áp dụng cho cả
-  align và fine-tune.
+- **OOM chỉ tốn một bước**: micro-batch bị OOM được giảm một nửa, bước đó làm lại, và kích thước mới **được giữ**
+  cho phần còn lại của job, nên không OOM lặp lại ở mỗi bước. Với fine-tune, kết quả không đổi (tích luỹ chính
+  xác). Với align, micro-batch nhỏ hơn làm **đổi hàm mục tiêu**, nên đây là sai khác protocol. Nó được ghi vào
+  `DONE.json` (`budget.protocol_deviation`) và đánh dấu trong bảng "Alignment budget actually used" của
+  `report.md`. Với cấu hình 80 GB thì không nên xảy ra; nếu xảy ra, báo lại cho nhóm.
 - `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` được đặt sẵn cho mọi job, để tránh OOM giả do phân mảnh bộ
   nhớ khi độ dài batch thay đổi.
 
@@ -213,8 +218,11 @@ variants:
   `resume_from_checkpoint: auto` trong `configs/protocol/align.yaml`).
 - Muốn chạy lại một job: xoá thư mục output của nó (ví dụ `rm -r runs/small_granite3b/ft/afp/xnli/s42`) rồi chạy
   lại lệnh.
-- OOM: micro-batch tự giảm một nửa, giữ nguyên kích thước mới đến hết job, gradient tích luỹ chính xác nên kết
-  quả không đổi (mục 4.1). Dòng `micro-batch lowered to ...` trong log cho biết điều này đã xảy ra.
+- OOM: micro-batch tự giảm một nửa và giữ nguyên kích thước mới đến hết job (mục 4.1). Dòng
+  `micro-batch lowered to ...` trong log cho biết điều này đã xảy ra. Fine-tune: kết quả không đổi. Align: bị đánh
+  dấu là sai khác protocol trong `report.md`.
+- Resume Nested-OTMoE: hỗn hợp anchor của lần chạy trước (`mixture/mixture_initial.json`) được dùng lại, không
+  dò lại trên mô hình đã train dở. Vì vậy một run bị ngắt rồi resume vẫn tương đương một run liên tục.
 - Push Hub lỗi: job align vẫn ghi `DONE.json` với `adapter_hub: null`, và các bước sau dùng adapter local
   `runs/.../align/<arm>/s42/final`. Hãy báo lại cho nhóm nếu gặp trường hợp này.
 - Job lỗi → các job phụ thuộc bị `[skip]`. Gửi log lỗi về, hoặc sửa xong thì chạy lại lệnh.

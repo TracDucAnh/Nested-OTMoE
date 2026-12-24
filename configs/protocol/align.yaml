@@ -48,9 +48,9 @@ hidden_ot_eps: 0.05              # Dinh et al. (2026), hidden-state OT, stage or
 hidden_ot_iters: 50
 hidden_ot_keep: 1.0
 
-# Nested-OTMoE (main method); values of configs/train/nested_otmoe.yaml
-align_data_dir: data/processed_alignment
-probe_source: flores
+# Nested-OTMoE (main method); values of configs/train/nested_otmoe.yaml.
+# Probe sentences (Stage 0) are drawn from the SHARED alignment set (its FLORES records, which cover every
+# language), so Nested-OTMoE sees no sentence the other arms do not: align_data_dir / probe_source are unused here.
 probe_samples: 200
 ppl_unit: token
 expert_repr: router

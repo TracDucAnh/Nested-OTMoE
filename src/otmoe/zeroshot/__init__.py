@@ -94,11 +94,14 @@ class MMMLU(Benchmark):
 
 
 class MMLUEnglish(Benchmark):
+    """root = the test file; other splits are read from an explicit path (items(lang, path_or_split))."""
+
     def languages(self):
         return ["en"]
 
     def items(self, lang, split="test"):
-        return [_mmlu_item(ex) for ex in read_json_records(self.root)]
+        path = self.root if split == "test" else split
+        return [_mmlu_item(ex) for ex in read_json_records(path)]
 
 
 def build_benchmarks(xtreme_dir="data/xtreme", mmmlu_dir="data/downstream/mmmlu",

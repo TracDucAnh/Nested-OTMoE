@@ -149,6 +149,16 @@ def load_probe_texts(data_dir: str, source: str, languages: Sequence[str], n_per
     langs = [canonical_lang(l) for l in languages]
     records = [_record_texts(r, set(langs)) for r in _load_records(source_paths(data_dir, [source])[0])
                if isinstance(r, dict)]
+    return probe_texts_from_records(records, langs, n_per_lang, seed, source)
+
+
+def probe_texts_from_records(records: Sequence[Dict[str, str]], languages: Sequence[str], n_per_lang: int,
+                             seed: int = 42, source: str = "records") -> Dict[str, List[str]]:
+    """Same selection as load_probe_texts, over given N-way records (clean protocol: the shared alignment set,
+    so Nested-OTMoE reads no sentence outside the set every arm is trained on). Records covering every language
+    (the FLORES part of the set) are preferred, so all languages are probed on the same content."""
+    langs = [canonical_lang(l) for l in languages]
+    records = [{l: r[l] for l in langs if l in r} for r in records]
     full = [r for r in records if all(l in r for l in langs)]
     pool = full if len(full) >= n_per_lang else records
     order = list(range(len(pool)))
