@@ -99,7 +99,8 @@ def make_tiny_granite(path: str, tokenizer_dir: str) -> str:
     cfg = GraniteMoeConfig(vocab_size=len(tok), hidden_size=32, intermediate_size=16, num_hidden_layers=4,
                            num_attention_heads=4, num_key_value_heads=2, num_local_experts=6, num_experts_per_tok=2,
                            max_position_embeddings=512, tie_word_embeddings=True, pad_token_id=tok.pad_token_id,
-                           eos_token_id=tok.eos_token_id, bos_token_id=tok.eos_token_id)
+                           eos_token_id=tok.eos_token_id, bos_token_id=tok.eos_token_id,
+                           logits_scaling=6.0)       # as granite-3.1-3b-a800m: logits = lm_head(h) / 6
     GraniteMoeForCausalLM(cfg).save_pretrained(path)
     return path
 

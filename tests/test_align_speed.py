@@ -105,6 +105,7 @@ def _assert_same(a, b):
 @pytest.mark.parametrize("checkpointing", [False, True])
 def test_contrastive_early_stop_is_exact_and_cheaper(clean, tmp_path, method, checkpointing):
     obj, items = _objective(clean, method, tmp_path, checkpointing)
+    obj.setup_queue(0)                        # in-batch negatives only, as the former implementation
 
     def combine(pair):
         loss, lb = pair

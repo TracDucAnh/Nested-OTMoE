@@ -23,6 +23,7 @@ from typing import Dict, Optional
 
 import numpy as np
 import torch
+import yaml
 
 from otmoe.config import save_resolved_config
 from otmoe.data.sampler import TokenBudgetBatchSampler
@@ -96,6 +97,23 @@ def add_trainer_args(parser: argparse.ArgumentParser) -> None:
 
 
 # ---------------------------------------------------------------------------------- checkpointing
+def refuse_resume_with_other_budget(args) -> None:
+    """Resuming checkpoints trained under another budget (e.g. 5 epochs -> now 3) would mix two LR schedules and
+    micro-batch sizes in one run. Refuse; archive or delete the old output dir instead."""
+    from otmoe.config import budget_diff
+
+    path = os.path.join(args.output_dir, "config.yaml")
+    if not os.path.exists(path) or not find_resume_checkpoint(args.output_dir, args.resume_from_checkpoint):
+        return
+    with open(path, encoding="utf-8") as f:
+        used = yaml.safe_load(f) or {}
+    diff = budget_diff(used, vars(args))
+    if diff:
+        raise RuntimeError(f"{args.output_dir} holds checkpoints trained with another budget "
+                           f"({', '.join(f'{k} {u} != {w}' for k, (u, w) in sorted(diff.items()))}); resuming would "
+                           "mix two runs. Move/delete it (run_plan.py --archive_stale) and train again.")
+
+
 def find_resume_checkpoint(output_dir: str, resume: Optional[str]) -> Optional[str]:
     if not resume:
         return None
@@ -203,6 +221,7 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
     diag_dir = os.path.join(args.output_dir, "diagnostics")
     if info.is_main:
         os.makedirs(diag_dir, exist_ok=True)
+        refuse_resume_with_other_budget(args)
         save_resolved_config(args, os.path.join(args.output_dir, "config.yaml"))
     jsonl_path = os.path.join(diag_dir, "train_log.jsonl")
 

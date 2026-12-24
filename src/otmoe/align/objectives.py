@@ -47,6 +47,9 @@ def add_common_align_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--afp_layer", type=int, default=0, help="block after the embeddings (paper: first layer)")
     g.add_argument("--afp_temperature", type=float, default=0.05)
     g.add_argument("--afp_alpha", type=float, default=1.5, help="weight of cross-lingual instruction following")
+    g.add_argument("--afp_negatives", type=int, default=127,
+                   help="negatives per anchor of L_MCL = in-batch + a MoCo-style queue of recent keys; paper: in-batch "
+                        "over a global batch of 128 (code all-gathers across 8 GPUs) -> 127. 0 = in-batch only")
     g.add_argument("--sara_lambda_js", type=float, default=1.5, help="SARA Sec. 4.3")
     g.add_argument("--hidden_ot_layer", type=int, default=None, help="0-indexed block (default: middle layer)")
     g.add_argument("--hidden_ot_eps", type=float, default=0.05)
@@ -168,9 +171,12 @@ class SharedSetObjective(AlignObjective):
         m = mask.unsqueeze(-1).to(h.dtype)
         return (h * m).sum(1) / m.sum(1).clamp(min=1.0)
 
-    def info_nce(self, query, key, q_texts, k_texts, temperature):
-        """One-way InfoNCE (query i vs every key of the micro-batch); in-batch 'negatives' that share the query
-        or the key sentence with the positive are masked (the shared set reuses records across targets)."""
+    def info_nce(self, query, key, q_texts, k_texts, temperature, queue=None, return_extra=False):
+        """One-way InfoNCE (query i vs every key of the micro-batch, plus the keys of `queue` if given); negatives
+        that share the query or the key sentence with the positive are masked (the shared set reuses records across
+        targets: a queued key of the same English record is a translation of the query, not a negative).
+
+        queue = (keys [K, d] L2-normalised and detached, key text ids [K], query text ids [K])."""
         q, k = F.normalize(query.float(), dim=-1), F.normalize(key.float(), dim=-1)
         sim = q @ k.t() / temperature
         n = sim.shape[0]
@@ -179,8 +185,16 @@ class SharedSetObjective(AlignObjective):
         ki = torch.tensor([_text_id(t) for t in k_texts], device=dev)
         dup = (qi[:, None] == qi[None, :]) | (ki[:, None] == ki[None, :])
         dup[torch.arange(n, device=dev), torch.arange(n, device=dev)] = False
-        sim = sim.masked_fill(dup, float("-inf"))
-        return F.cross_entropy(sim, torch.arange(n, device=dev))
+        logits = sim.masked_fill(dup, float("-inf"))
+        if queue is not None and queue[0].shape[0]:
+            qk, qki, qqi = queue
+            bad = (qki[None, :] == ki[:, None]) | (qqi[None, :] == qi[:, None])
+            logits = torch.cat([logits, (q @ qk.t() / temperature).masked_fill(bad, float("-inf"))], dim=1)
+        loss = F.cross_entropy(logits, torch.arange(n, device=dev))
+        if return_extra:
+            return loss, {"keys": k.detach(), "key_ids": ki, "query_ids": qi,
+                          "negatives": float(torch.isfinite(logits).sum(1).float().mean()) - 1.0}
+        return loss
 
 
 # ------------------------------------------------------------------------------------------------ arms
@@ -207,6 +221,28 @@ class _PairContrastive(SharedSetObjective):
     METRICS = ("align_loss", "lb_loss")
     layer: int = 0
     temperature: float = 1.0
+    n_negatives: int = 0                     # 0: in-batch negatives only; else in-batch + queue, fixed in total
+    enqueue: bool = True                     # off during the memory probe (its items must not enter the queue)
+
+    def setup_queue(self, n_negatives: int):
+        self.n_negatives = max(0, int(n_negatives))
+        self.queue = []                      # FIFO of (keys, key ids, query ids), newest last
+
+    def queued(self, n_in_batch: int):
+        """The most recent max(0, n_negatives - (n - 1)) keys: negatives per anchor stay n_negatives whatever the
+        micro-batch (an OOM-lowered micro-batch no longer changes the number of negatives)."""
+        want = self.n_negatives - (n_in_batch - 1)
+        if not self.n_negatives or want <= 0 or not getattr(self, "queue", None):
+            return None
+        keys, kid, qid = (torch.cat([e[i] for e in self.queue]) for i in range(3))
+        return keys[-want:], kid[-want:], qid[-want:]
+
+    def push(self, extra):
+        if not self.n_negatives or not self.enqueue:
+            return
+        self.queue.append((extra["keys"], extra["key_ids"], extra["query_ids"]))
+        while sum(e[0].shape[0] for e in self.queue) - self.queue[0][0].shape[0] >= self.n_negatives:
+            self.queue.pop(0)                # keep just enough recent keys for any micro-batch size
 
     def contrastive(self, items):
         en, xs = [rec[ENGLISH] for rec, _ in items], [rec[t] for rec, t in items]
@@ -215,18 +251,34 @@ class _PairContrastive(SharedSetObjective):
         h_x = out.hidden_states[self.layer + 1]                             # hidden_states[i+1] = block i output
         en_ids, en_mask = self.encode(en)
         h_en = self.hidden_at(en_ids, en_mask, self.layer)
-        loss = self.info_nce(self.mean_pool(h_en, en_mask), self.mean_pool(h_x, x_mask), en, xs, self.temperature)
+        loss, extra = self.info_nce(self.mean_pool(h_en, en_mask), self.mean_pool(h_x, x_mask), en, xs,
+                                    self.temperature, queue=self.queued(len(items)), return_extra=True)
+        self.push(extra)                                                    # after use: never its own negative
+        self.last_negatives = extra["negatives"]
         return loss, self.lb_loss(tap, x_mask)                              # LB on the target sentences
+
+    def micro_loss(self, chunk):
+        self.enqueue = False
+        try:
+            return self.loss(chunk)[0]
+        finally:
+            self.enqueue = True
 
 
 class AFPObjective(_PairContrastive):
     """Li et al. (NAACL 2024): L_MCL (InfoNCE on the first layer after the embeddings, cosine, tau=0.05)
-    + alpha * L_CIF (English input + "Answer in <target language>:", loss on the target sentence only)."""
+    + alpha * L_CIF (English input + "Answer in <target language>:", loss on the target sentence only).
+
+    Negatives: the paper's batch is 128 and its code (github.com/chongli17/CrossLingualAlignment, cl_forward)
+    all-gathers the embeddings of every GPU, i.e. 127 negatives per anchor. Our micro-batch is 32 (protocol), so
+    the missing negatives come from a MoCo-style FIFO queue of the target keys of the latest micro-batches (detached;
+    at most ~2 optimizer steps old, so no momentum encoder is needed). In-batch keys keep their gradient, as in AFP."""
     name = "afp"
-    METRICS = ("align_loss", "cif_loss", "lb_loss")
+    METRICS = ("align_loss", "cif_loss", "lb_loss", "mcl_negatives")
 
     def setup_method(self):
         self.layer, self.temperature = self.args.afp_layer, self.args.afp_temperature
+        self.setup_queue(self.args.afp_negatives)
 
     def loss(self, items):
         mcl, lb = self.contrastive(items)
@@ -244,7 +296,8 @@ class AFPObjective(_PairContrastive):
         out, _ = self.forward(ids, mask)
         cif = self.lm_loss(out.last_hidden_state, ids, mask, label * mask)
         total = mcl + self.args.afp_alpha * cif + self.lambda_lb * lb
-        return total, {"align_loss": mcl.detach(), "cif_loss": cif.detach(), "lb_loss": lb.detach()}
+        return total, {"align_loss": mcl.detach(), "cif_loss": cif.detach(), "lb_loss": lb.detach(),
+                       "mcl_negatives": torch.tensor(self.last_negatives)}
 
 
 class SARAObjective(SharedSetObjective):

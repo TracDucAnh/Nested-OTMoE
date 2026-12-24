@@ -207,3 +207,18 @@ def test_batch_knobs_and_sticky_oom(monkeypatch):
     assert ftc[ftc.index("--batch_scale") + 1] == "0.5"
     zsc = jobs["zeroshot/none/s42"].build()
     assert zsc[zsc.index("--batch_size") + 1] == "32"            # EVAL_BATCH["zeroshot"] 64 x 0.5
+
+
+def test_resume_under_another_budget_is_refused(clean, tmp_path):
+    """A partly trained align run (checkpoints present) is never resumed under another budget, e.g. 5 epochs ->
+    3: the first steps would follow the old LR schedule / micro-batch. Same budget -> resume as usual."""
+    import align
+
+    out = str(tmp_path / "cpt")
+    base = ["--config", clean["align_cfg"], "--method", "cpt", "--model_name_or_path", clean["granite"],
+            "--align_set", clean["align_set"], "--output_dir", out, "--device", "cpu",
+            "--save_steps", "1", "--resume_from_checkpoint", "auto"]
+    align.main(base + ["--num_train_epochs", "2"])
+    with pytest.raises(RuntimeError, match="another budget"):
+        align.main(base + ["--num_train_epochs", "1"])
+    align.main(base + ["--num_train_epochs", "2"])       # unchanged budget: resumes

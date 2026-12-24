@@ -55,6 +55,23 @@ def parse_args_with_config(parser: argparse.ArgumentParser, argv: Optional[List[
     return args
 
 
+# The shared alignment budget. A run trained (or partly trained) with other values is not comparable, and must not
+# be resumed under the current values either: its LR schedule and micro-batches were those of the old budget.
+BUDGET_KEYS = ("num_train_epochs", "max_steps", "learning_rate", "warmup_ratio", "align_batch_size",
+               "align_micro_batch_size", "align_max_length", "lb_loss_coef", "lambda_lb", "align_set", "seed")
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+        return abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)), abs(float(b)))
+    return a == b
+
+
+def budget_diff(used: dict, wanted: dict) -> dict:
+    """{key: (used, wanted)} over BUDGET_KEYS present in both."""
+    return {k: (used[k], wanted[k]) for k in BUDGET_KEYS if k in used and k in wanted and not _same(used[k], wanted[k])}
+
+
 def save_resolved_config(args: argparse.Namespace, path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     data = {k: v for k, v in vars(args).items() if k != "config"}

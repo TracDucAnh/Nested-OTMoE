@@ -96,7 +96,7 @@ cặp (AFP, Hidden-OT) thì dùng cặp (English, t). Nested-OTMoE dùng bản g
 | Tham số | Giá trị | Ghi chú |
 |---|---|---|
 | Epoch | **3** lượt qua tập chung | ≈ 1.22k bước/epoch, ≈ 3.65k bước, ≈ 234k lượt item |
-| Batch toàn cục | 64 item; micro-batch 32 (= 32 in-batch negative cho phần contrastive của AFP) | Không đổi khi dùng nhiều GPU (`align_global_batch / align_gpus` mỗi rank) |
+| Batch toàn cục | 64 item; micro-batch 32. Phần contrastive của AFP luôn có 127 negative/anchor như bài gốc (31 in-batch + queue kiểu MoCo), không phụ thuộc micro-batch | Không đổi khi dùng nhiều GPU (`align_global_batch / align_gpus` mỗi rank) |
 | Độ dài tối đa | 128 token | |
 | Optimizer | AdamW, LR 2e-4, warmup 3%, linear decay, clip 1.0 | |
 | LoRA | r=16, α=32, dropout 0, attention (q,k,v,o) + mọi FFN/expert (gồm expert dạng fused của Granite qua PEFT `target_parameters`, và shared expert), **mọi layer**, **không router** | |
@@ -142,7 +142,7 @@ kiểm soát "chỉ cần thấy thêm văn bản đa ngữ".
 |---|---|---|---|---|
 | `none` | — | tham chiếu | Không align | Mọi Δ được tính so với arm này |
 | `cpt` | — | tham chiếu | LM trên câu đích của tập chung + λ_LB·LB | Kiểm soát hiệu ứng "thêm dữ liệu đa ngữ" |
-| `afp` | Li et al. (NAACL 2024), *Align after Pre-train* | train | MCL: InfoNCE ở layer đầu tiên sau embedding, mean-pool, cosine, τ = 0.05, in-batch negative; CIF: ngữ cảnh English + "Answer in ⟨lang⟩:" → câu đích, loss trên token đáp án; L = L_MCL + 1.5·L_CIF (+ λ_LB·LB) | Bài gốc trộn thêm dữ liệu instruction; ở đây CIF dựng từ chính tập song song chung (p_src = 0) |
+| `afp` | Li et al. (NAACL 2024), *Align after Pre-train* | train | MCL: InfoNCE ở layer đầu tiên sau embedding, mean-pool, cosine, τ = 0.05, **127 negative/anchor** (in-batch + queue kiểu MoCo các key câu đích gần nhất, detach, mask bản dịch cùng bản ghi); CIF: ngữ cảnh English + "Answer in ⟨lang⟩:" → câu đích, loss trên token đáp án; L = L_MCL + 1.5·L_CIF (+ λ_LB·LB) | Bài gốc trộn thêm dữ liệu instruction; ở đây CIF dựng từ chính tập song song chung (p_src = 0) |
 | `sara` | SARA (Findings ACL 2026) | train | Prior routing tiếng Anh = phân phối softmax dày, trung bình theo token, tính offline từ mô hình đông lạnh; JS(prior_en ‖ routing_t) trên middle band; L = LM + λ_LB·LB + λ_JS·JS | λ_JS = **1.5** (§4.3 của bài) |
 | `router_align` | Bandarkar et al. (arXiv 2610.01921, 2026), *Cross-Lingual Alignment for Decoder-Only Models using MoE Routers*; code `lucasbandarkar/xl_moe_alignment` | train | L = LM(câu đích) + 200·α·mean_{l∈M} KL(p̄_en,l ‖ p̄_t,l); p̄ = trung bình theo token (bỏ padding) của softmax dày trên logit router, chuẩn hoá lại; gradient qua cả hai câu; + λ_LB·LB | Đúng hàm mục tiêu của code công bố (đường non-packed, `tests/test_router_align.py` so khớp loss và gradient). α = 0.1 và M = layer 7–19 (1-indexed) là cấu hình công bố cho Marco-Nano; backbone khác dùng dải tỉ lệ theo độ sâu (32 layer → 7–21, 0-indexed) |
 | `hidden_ot` | Dinh et al. (2026) | train | OT entropic (Sinkhorn, ε = 0.05, 50 vòng, plan không gradient) giữa token đích và token English ở hidden state layer giữa, chi phí 1 − cos; + MSE giữ biểu diễn English so với mô hình đông lạnh; + λ_LB·LB | **Đảo thứ tự stage**: bài gốc fine-tune trước rồi align sau; ở đây align trước rồi fine-tune, để khớp protocol chung |
@@ -335,6 +335,14 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 1. **Dinh et al.**: đảo thứ tự stage (align → fine-tune thay vì fine-tune → align).
 2. **AFP**: CIF dựng từ tập song song chung (không có dữ liệu instruction, nên không có p_src = 0.5 như bài gốc);
    LoRA + ngân sách chung thay vì full FT 10k bước, LR 1e-5.
+   - Negative của MCL: bài gốc dùng batch 128, và code (`chongli17/CrossLingualAlignment`, `cl_forward`)
+     all-gather embedding qua 8 GPU, nên mỗi anchor có 127 negative. Micro-batch của protocol là 32, nên phần
+     thiếu được lấy từ một queue FIFO kiểu MoCo chứa key câu đích của các micro-batch gần nhất (detach, cũ nhất
+     ≈ 2 bước optimizer, nên không cần momentum encoder). Key trong batch vẫn có gradient như AFP. Key cùng bản
+     ghi English (bản dịch của query sang ngôn ngữ khác) hoặc cùng câu đích bị mask. Micro-batch giảm do OOM thì
+     queue dài ra, tổng vẫn 127. Sau resume, queue rỗng trong vài micro-batch đầu.
+   - Pooling: mean-pool. Bài gốc cho phép mean hoặc last token (App. B.1: cả hai tốt như nhau); code ví dụ dùng
+     last token.
 3. **SARA**: λ_JS = 1.5 như bài gốc (§4.3). Khác ở chỗ: LoRA thay vì full FT, ngân sách chung (3 epoch) thay vì
    2 epoch, và dữ liệu song song chung thay vì MMLU-ProX/GSM8K dịch.
 4. *(bỏ)* MidAlign không còn trong pool: bài gốc xen kẽ bước task và bước align trong lúc fine-tune, không tách
@@ -357,6 +365,10 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 11. **Bộ nhớ**: arm nào cần gradient checkpointing để vừa GPU 80 GB thì bật cho arm đó (ghi trong
    `diagnostics/memory_fit.json`). Kết quả không đổi, chỉ thời gian thật tăng. Bảng budget của `report.md` báo
    thời gian thật, kèm cột `Grad. checkpointing` và `Probe peak (GB)` của từng run.
+12. **Granite `logits_scaling`**: Granite-3.1 chia logit của LM head cho `logits_scaling = 6`. Mọi loss LM tính từ
+   hidden state (CPT, SARA, Router-Align, CIF của AFP, LM và NLL dò anchor của Nested-OTMoE) đi qua
+   `get_lm_head`, hàm này áp dụng phép chia đó. Nhờ vậy loss bằng đúng causal-LM loss của mô hình (có test).
+   Các run Granite trước bản sửa này dùng logit sắc gấp 6 lần và không so sánh được.
 
 ## 12. Tài liệu tham khảo
 
@@ -364,7 +376,7 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 - Router-Align (Bandarkar et al., 2026): paper https://arxiv.org/abs/2610.01921 ; code https://github.com/lucasbandarkar/xl_moe_alignment (đọc ở commit 6ff4f66)
 - MidAlign code: https://github.com/dannigt/mid-align ; paper: https://aclanthology.org/2025.acl-long.778/
 - Wang & Isola, 2020. Alignment and uniformity on the hypersphere. ICML.
-- Li et al., 2024. Align after Pre-train (AFP). NAACL. https://aclanthology.org/2024.naacl-long.445/
+- Li et al., 2024. Align after Pre-train (AFP). NAACL. https://aclanthology.org/2024.naacl-long.445/ ; code https://github.com/chongli17/CrossLingualAlignment
 - Wang et al., 2025. INCLINE. ACL. https://aclanthology.org/2025.acl-long.270/
 - Liu & Niehues, 2025. MidAlign. ACL.
 - Bandarkar et al., 2026. Multilingual Routing in Mixture-of-Experts. ICLR. https://arxiv.org/abs/2510.04694

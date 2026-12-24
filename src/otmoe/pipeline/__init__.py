@@ -277,8 +277,6 @@ class Running:
 # ------------------------------------------------------------------------------- stale results (budget changed)
 # The shared alignment budget: a finished align job trained with other values is not comparable with the arms
 # trained now (e.g. 5 epochs before, 3 epochs now), and neither is anything built on its adapter.
-BUDGET_KEYS = ("num_train_epochs", "max_steps", "learning_rate", "warmup_ratio", "align_batch_size",
-               "align_micro_batch_size", "align_max_length", "lb_loss_coef", "lambda_lb", "align_set", "seed")
 
 
 def _cmd_values(cmd: List[str]) -> dict:
@@ -293,21 +291,17 @@ def _cmd_values(cmd: List[str]) -> dict:
     return vals
 
 
-def _same(a, b) -> bool:
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
-        return abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)), abs(float(b)))
-    return a == b
-
-
 def budget_mismatch(job: Job) -> Dict[str, tuple]:
-    """{key: (used, expected)} for a finished align job whose resolved config differs from the current plan."""
+    """{key: (used, expected)} for an align job (finished OR partly trained: its checkpoints would be resumed)
+    whose resolved config differs from the current plan."""
+    from otmoe.config import budget_diff
+
     path = os.path.join(job.out_dir, "config.yaml")
-    if job.kind != "align" or not job.is_done() or not os.path.exists(path):
+    if job.kind != "align" or not os.path.exists(path):
         return {}
     with open(path, encoding="utf-8") as f:
         used = yaml.safe_load(f) or {}
-    want = _cmd_values(job.build())
-    return {k: (used.get(k), want[k]) for k in BUDGET_KEYS if k in want and k in used and not _same(used[k], want[k])}
+    return budget_diff(used, _cmd_values(job.build()))
 
 
 def stale_jobs(jobs: Dict[str, Job]) -> Dict[str, str]:
@@ -315,7 +309,7 @@ def stale_jobs(jobs: Dict[str, Job]) -> Dict[str, str]:
     finished job that (transitively) uses their adapter. -> {job id: reason}"""
     stale = {}
     for j, job in jobs.items():
-        mm = budget_mismatch(job)
+        mm = budget_mismatch(job)     # finished or partly trained
         if mm:
             stale[j] = ", ".join(f"{k} {u} != {w}" for k, (u, w) in sorted(mm.items()))
     changed = True

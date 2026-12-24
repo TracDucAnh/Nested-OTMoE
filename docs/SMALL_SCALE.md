@@ -272,6 +272,9 @@ variants:
   `resume_from_checkpoint: auto` trong `configs/protocol/align.yaml`).
 - Muốn chạy lại một job: xoá thư mục output của nó (ví dụ `rm -r runs/small_granite3b/ft/afp/xnli/s42`) rồi chạy
   lại lệnh.
+- Job align đang dở (có checkpoint) với ngân sách khác cấu hình hiện tại thì **không** được resume: trộn hai LR
+  schedule và hai micro-batch trong một run. `align.py` báo lỗi `holds checkpoints trained with another budget`;
+  `run_plan` liệt kê nó trong `[stale]` như job đã xong.
 - `[stale] ...` rồi lệnh dừng: một job align đã xong với ngân sách khác cấu hình hiện tại (ví dụ 5 epoch trong khi
   `configs/protocol/align.yaml` giờ là 3), kèm các job xây trên adapter của nó. Chúng không so sánh được với các
   arm train bây giờ. Chạy lại lệnh với `--archive_stale`: các thư mục này được đổi tên thành

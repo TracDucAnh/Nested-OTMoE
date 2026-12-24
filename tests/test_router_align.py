@@ -24,9 +24,8 @@ def _released_objective(obj, items):
     ids_src, mask_src = enc["input_ids"][:B], enc["attention_mask"][:B]
     ids_tgt, mask_tgt = enc["input_ids"][B:], enc["attention_mask"][B:]
     ids, mask = torch.cat([ids_tgt, ids_src]), torch.cat([mask_tgt, mask_src])
-    with RouterTap(obj.ctx.gates, obj.ra_layers) as tap:
-        out = obj.ctx.decoder(input_ids=ids, attention_mask=mask, use_cache=False)
-    logits_tgt = obj.ctx.lm_head(out.last_hidden_state[:B]).float()
+    with RouterTap(obj.ctx.gates, obj.ra_layers) as tap:      # the model's own forward (applies logits_scaling)
+        logits_tgt = obj.ctx.model(input_ids=ids, attention_mask=mask, use_cache=False).logits[:B].float()
     labels = ids_tgt.clone()
     labels[mask_tgt == 0] = -100
     lm = F.cross_entropy(logits_tgt[:, :-1].reshape(-1, logits_tgt.shape[-1]), labels[:, 1:].reshape(-1),
@@ -85,3 +84,17 @@ def test_english_side_receives_gradient(clean, tmp_path):
         obj.ctx.decoder(input_ids=en_ids, attention_mask=en_mask, use_cache=False)
     obj.routing_kl(en_tap, en_mask, tap, mask).backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in obj.params)
+
+
+@pytest.mark.parametrize("method", ["cpt", "router_align"])
+def test_lm_loss_matches_the_models_causal_lm_loss(clean, tmp_path, method):
+    """Granite divides the LM head output by config.logits_scaling (6 here, as granite-3.1-3b): LM terms computed
+    from hidden states must equal the model's own causal-LM loss."""
+    obj, items = _objective(clean, method, tmp_path)
+    assert getattr(obj.ctx.model.get_base_model().config, "logits_scaling", 1.0) == 6.0
+    ids, mask = obj.encode([rec[t] for rec, t in items])
+    labels = ids.masked_fill(mask == 0, -100)
+    with torch.no_grad():
+        ref = obj.ctx.model(input_ids=ids, attention_mask=mask, labels=labels).loss
+        ours = obj.lm_loss(obj.forward(ids, mask)[0].last_hidden_state, ids, mask)
+    assert torch.allclose(ours, ref, atol=1e-5), (ours, ref)

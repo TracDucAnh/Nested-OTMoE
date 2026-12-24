@@ -37,9 +37,32 @@ def get_decoder(model):
     return decoder
 
 
+class ScaledLMHead(torch.nn.Module):
+    """LM head + the output scaling the model's own forward applies (GraniteMoE: logits / config.logits_scaling).
+    Holds no parameters of its own: `head` stays the model's module (not registered here as a child)."""
+
+    def __init__(self, head: torch.nn.Module, divide_by: float):
+        super().__init__()
+        object.__setattr__(self, "head", head)
+        self.divide_by = float(divide_by)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        return self.head(hidden) / self.divide_by
+
+
 def get_lm_head(model):
+    """Hidden states -> the SAME logits as model(...).logits (so LM losses computed from hidden states match the
+    model's causal-LM loss). Granite MoE divides the head output by config.logits_scaling (6.0 for
+    granite-3.1-3b-a800m); without it every LM term and NLL computed from hidden states would be 6x too sharp."""
     inner = model.get_base_model() if hasattr(model, "get_base_model") else model
-    return inner.get_output_embeddings()
+    head = inner.get_output_embeddings()
+    scale = getattr(inner.config, "logits_scaling", None)
+    if scale not in (None, 1, 1.0):
+        return ScaledLMHead(head, scale)
+    for attr in ("final_logit_softcapping", "logit_scale"):
+        if getattr(inner.config, attr, None) not in (None, 1, 1.0):
+            raise NotImplementedError(f"{type(inner).__name__}: {attr} is not applied by get_lm_head")
+    return head
 
 
 def get_decoder_layers(model) -> torch.nn.ModuleList:
