@@ -17,7 +17,10 @@ Job graph of one plan (per seed s; `arm` ranges over none + the trained arms):
 
 A job is done when <out_dir>/DONE.json exists; finished jobs are skipped on restart (resume).
 
-Scheduling: every job whose dependencies are done is started as soon as its GPU share is free (alignment = a whole
+Stages (staged scheduling, default): 1 align -> 2 represent + diag -> 3 ft/select/ftint -> 4 zsselect/zeroshot ->
+5 collect; a stage starts when every GPU job of the earlier stages has finished (run_plan.py --no_stage_barrier
+lets them overlap). Inside the open stage, every job whose dependencies are done is started as soon as its GPU
+share is free (alignment = a whole
 GPU, other jobs = 1/slots_per_gpu of one); the rest waits in a queue ordered by priority (alignment first). GPU
 shares and running jobs are recorded in lock files, so several run_plan.py processes on one machine (different
 plans, ablations, or the same plan on more GPUs) share the GPUs without over-subscribing them and never run the
@@ -56,6 +59,11 @@ class Job:
     gpus: int = 1
     units: int = 1                     # share of a GPU (a GPU has `slots_per_gpu` units)
     priority: int = 0                  # higher first among ready jobs
+    stage: int = 0                     # 0 = from STAGE_OF[kind]
+
+    def __post_init__(self):
+        if not self.stage:
+            self.stage = STAGE_OF.get(self.kind, 5)
 
     @property
     def done_path(self) -> str:
@@ -81,7 +89,15 @@ def load_plan(path: str) -> dict:
 
 # per-job batch sizes at batch_scale 1 (calibrated for a ~3B MoE on one 80 GB GPU; plans scale them down for
 # larger backbones). Memory-only: effective fine-tuning batch, alignment batch and in-batch negatives are fixed.
-EVAL_BATCH = {"zeroshot": 32, "represent": 128, "diagnose": 64}
+EVAL_BATCH = {"zeroshot": 64, "represent": 128, "diagnose": 64}   # zero-shot: rows, <= 1024 tokens each on average
+
+# Stages of the clean protocol. With `staged` scheduling (default) a stage starts only when every GPU job of the
+# previous stages has finished (done, failed or skipped); inside a stage jobs run in parallel on all GPUs.
+# Collect jobs use no GPU and never hold a stage back.
+STAGES = {1: "alignment", 2: "representation + Nested-OTMoE diagnostics", 3: "XTREME fine-tuning + evaluation",
+          4: "zero-shot LLM benchmarks", 5: "final collect"}
+STAGE_OF = {"align": 1, "represent": 2, "diag": 2, "ft": 3, "select": 3, "ftint": 3, "zeroshot": 4, "zsselect": 4,
+            "collect": 5}
 
 
 def eval_batch(plan: dict, kind: str) -> List[str]:
@@ -238,7 +254,7 @@ def build_jobs(plan: dict, use_hub: bool = True) -> Dict[str, Job]:
     add(Job("collect/represent", "collect", f"{run}/analysis_represent", stage2,
             lambda: [PY, "scripts/collect_and_analyze.py", "--run_dir", run, "--out_dir", f"{run}/analysis_represent",
                      "--stage", "alignment + representation (fine-tuning still running)"] + push,
-            gpus=0, units=0, priority=5))
+            gpus=0, units=0, priority=5, stage=2))
     others = [j for j in jobs if j != "collect/represent"]
     add(Job("collect", "collect", f"{run}/analysis", others,
             lambda: [PY, "scripts/collect_and_analyze.py", "--run_dir", run, "--out_dir", f"{run}/analysis",
@@ -374,8 +390,11 @@ def running_elsewhere(job: Job) -> bool:
 
 
 def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir: str, dry_run: bool = False,
-             max_retries: int = 0, poll: float = 10.0, print_fn=print, lock_dir: Optional[str] = None) -> Dict[str, str]:
+             max_retries: int = 0, poll: float = 10.0, print_fn=print, lock_dir: Optional[str] = None,
+             staged: bool = True) -> Dict[str, str]:
     """Run every job whose deps are done, packing them onto GPUs; the rest waits. Returns the final status.
+
+    staged=True: additionally, a job waits until every GPU job of an earlier stage has finished (STAGES).
 
     GPU capacity is shared with every other scheduler using the same `lock_dir` (default: a machine-wide temp dir)."""
     os.makedirs(log_dir, exist_ok=True)
@@ -390,7 +409,7 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
         pending = [j for j in jobs if j not in seen]
         while pending:
             ready = sorted([j for j in pending if all(d in seen or d not in jobs for d in jobs[j].deps)],
-                           key=lambda j: -jobs[j].priority)
+                           key=lambda j: (jobs[j].stage if staged else 0, -jobs[j].priority))
             if not ready:
                 print_fn(f"unresolvable dependencies: {pending}")
                 break
@@ -398,6 +417,8 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
                 order.append(j)
                 seen.add(j)
                 pending.remove(j)
+        if staged:   # dependencies never point to a later stage, so stage order is a valid execution order
+            order.sort(key=lambda j: jobs[j].stage)
         for j in jobs:
             if status[j] == "done":
                 print_fn(f"[done]  {j}")
@@ -407,14 +428,25 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
                 cmd = shlex.join(job.build())
             except FileNotFoundError:
                 cmd = "(command resolved at launch: needs the outputs of " + ", ".join(job.deps) + ")"
-            print_fn(f"[todo]  {j}  gpus={job.gpus} units={job.units}\n        {cmd}")
+            print_fn(f"[todo]  {j}  stage={job.stage} gpus={job.gpus} units={job.units}\n        {cmd}")
         return status
 
     ledger = GpuLedger(lock_dir or default_lock_dir())
     last_beat = 0.0
 
+    current = {"stage": None, "frontier": float("inf")}
+
+    def update_frontier():
+        """Lowest stage that still has an unfinished GPU job (inf when none)."""
+        live = [jobs[j].stage for j in jobs if jobs[j].gpus and status[j] in ("pending", "running")]
+        current["frontier"] = min(live) if live else float("inf")
+
+    def stage_open(j):
+        """Staged scheduling: every GPU job of an earlier stage is finished."""
+        return not staged or jobs[j].stage <= current["frontier"]
+
     def ready(j):
-        if status[j] != "pending":
+        if status[j] != "pending" or not stage_open(j):
             return False
         if jobs[j].kind == "collect":   # collects whatever finished, even if some jobs failed
             return all(status.get(d, "done") in ("done", "failed", "skipped") for d in jobs[j].deps)
@@ -463,8 +495,16 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
                 if status[j] == "pending" and blocked(j):
                     status[j], changed = "skipped", True
                     print_fn(f"[skip]  {j} (a dependency failed)")
+        # announce stage changes (staged scheduling)
+        update_frontier()
+        if staged:
+            now = current["frontier"] if current["frontier"] != float("inf") else None
+            if now != current["stage"] and now is not None:
+                current["stage"] = now
+                n = sum(1 for j in jobs if jobs[j].stage == now and jobs[j].gpus and status[j] == "pending")
+                print_fn(f"[stage] {now}: {STAGES.get(now, '')} ({n} GPU job(s) on GPUs {gpus})")
         # launch
-        for j in sorted([j for j in jobs if ready(j)], key=lambda j: -jobs[j].priority):
+        for j in sorted([j for j in jobs if ready(j)], key=lambda j: (jobs[j].stage, -jobs[j].priority)):
             job = jobs[j]
             share = job.units / slots_per_gpu if job.gpus else 0.0
             with ledger:   # check + claim atomically w.r.t. every other scheduler using this lock dir
@@ -484,7 +524,7 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
                     # while whole-GPU jobs (alignment) still wait: pack small jobs onto partially used GPUs and
                     # keep whole GPUs free; otherwise spread them over the emptiest GPUs (no GPU left idle)
                     whole_waiting = any(status[k] == "pending" and jobs[k].gpus and jobs[k].units >= slots_per_gpu
-                                        and k != j for k in jobs) and share < 1.0
+                                        and k != j and stage_open(k) for k in jobs) and share < 1.0
                     cands = sorted([g for g in gpus if free[g] + 1e-6 >= share],
                                    key=lambda g: free[g] if whole_waiting else -free[g])
                     if len(cands) < job.gpus:
@@ -502,6 +542,7 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
                 env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
                 if chosen:
                     env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, chosen))
+                    env["OTMOE_GPU_SHARE"] = f"{share:.4f}"   # memory cap of the job (utils/memory.py)
                 log = open(os.path.join(log_dir, j.replace("/", "__") + ".log"), "a", encoding="utf-8")
                 log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} GPUs {chosen}\n{shlex.join(cmd)}\n\n")
                 log.flush()

@@ -87,6 +87,19 @@ def train(model: HeadModel, train_feats: List[dict], dev_eval, cfg: dict, pad_id
     lengths = [len(f["input_ids"]) for f in train_feats]
     mbs = int(cfg.get("micro_batch_size") or bs)
     cuda = torch.device(device).type == "cuda"
+    fit = None
+    if cfg.get("memory_probe", True):
+        # worst-case micro-batch (the longest features) forward + backward before training: halve the micro-batch
+        # (exact accumulation) until it fits the job's GPU share, gradient checkpointing only below bs/8
+        from otmoe.utils.memory import fit_micro_batch
+
+        model.train()
+        longest = sorted(train_feats, key=lambda f: -len(f["input_ids"]))[:mbs]
+
+        def make_step(m):
+            return lambda: _loss(model, longest[:m], pad_id, device)[0].backward()
+        fit = fit_micro_batch(make_step, mbs, params, device, model, exact_micro=True, min_micro=max(1, mbs // 8))
+        mbs = fit["micro"]
     if cuda:
         torch.cuda.reset_peak_memory_stats(device)
     t0 = time.time()
@@ -126,7 +139,7 @@ def train(model: HeadModel, train_feats: List[dict], dev_eval, cfg: dict, pad_id
     peak = torch.cuda.max_memory_allocated(device) / 2 ** 30 if cuda else None
     return {"epochs": log, "best_dev_en": best, "best_epoch": best_epoch, "stopped_early": len(log) < cfg["epochs"],
             "batch_size": bs, "micro_batch_size_final": mbs, "train_seconds": round(time.time() - t0, 1),
-            "peak_mem_gb": None if peak is None else round(peak, 1)}
+            "peak_mem_gb": None if peak is None else round(peak, 1), "memory_fit": fit}
 
 
 # ------------------------------------------------------------------------------------------ prediction
@@ -134,7 +147,8 @@ def train(model: HeadModel, train_feats: List[dict], dev_eval, cfg: dict, pad_id
 def _forward_batches(model: HeadModel, feats, pad_id, device, batch_size, before_forward=None):
     model.eval()
     outs: List[Optional[torch.Tensor]] = [None] * len(feats)
-    order = sorted(range(len(feats)), key=lambda i: len(feats[i]["input_ids"]))
+    # longest first: the heaviest batch runs (and, if needed, is split by run_oom_safe) at the very start
+    order = sorted(range(len(feats)), key=lambda i: -len(feats[i]["input_ids"]))
 
     def run(idx):
         b = collate([feats[i] for i in idx], pad_id, device, ())

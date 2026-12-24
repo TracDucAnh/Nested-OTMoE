@@ -79,6 +79,10 @@ def add_trainer_args(parser: argparse.ArgumentParser) -> None:
 
     g = parser.add_argument_group("checkpointing / logging")
     g.add_argument("--save_steps", type=int, default=200)
+    g.add_argument("--gradient_checkpointing", action="store_true",
+                   help="always use (exact) activation checkpointing; otherwise the memory probe turns it on if needed")
+    g.add_argument("--no_memory_probe", action="store_true",
+                   help="skip the worst-case micro-batch probe before training (utils/memory.py)")
     g.add_argument("--resume_from_checkpoint", default=None, help="'auto' or a checkpoint dir")
     g.add_argument("--log_every", type=int, default=10)
     g.add_argument("--cache_dir", default=None, help="data caches (default <output_dir>/cache)")
@@ -184,6 +188,9 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     info = du.setup_distributed(args.device, args.nccl_timeout_minutes)
+    from otmoe.utils.memory import apply_gpu_share
+
+    apply_gpu_share(info.device)                  # this job's share of the GPU (OTMOE_GPU_SHARE, set by run_plan)
     if not info.is_main:
         import logging
 
@@ -210,6 +217,10 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
     resume_dir = find_resume_checkpoint(args.output_dir, args.resume_from_checkpoint)
     model = attach_lora(base, args, lora_layers, resume_dir)
     model.to(info.device)
+    if getattr(args, "gradient_checkpointing", False):
+        from otmoe.utils.memory import enable_gradient_checkpointing
+
+        logger.info(f"gradient checkpointing: {enable_gradient_checkpointing(model)}")
     if info.is_main:
         model.print_trainable_parameters()
     params = [p for p in model.parameters() if p.requires_grad]
@@ -253,6 +264,22 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
 
     if objective is not None:
         objective.setup(ctx)
+        # memory probe of the worst-case micro-batch BEFORE training (gradient checkpointing first, then smaller
+        # micro-batches); every rank uses the same (smallest) micro-batch and the same checkpointing setting
+        fit = objective.fit_memory(model, info.device) if not getattr(args, "no_memory_probe", False) else None
+        if fit is not None:
+            if info.is_distributed:
+                allfit = du.all_gather_objects((fit["micro"], fit["checkpointing"]), info)
+                args.align_micro_batch_size = min(m for m, _ in allfit)
+                if any(c for _, c in allfit) and not fit["checkpointing"]:
+                    from otmoe.utils.memory import enable_gradient_checkpointing
+
+                    fit["checkpointing"] = enable_gradient_checkpointing(model)
+                fit["micro"] = args.align_micro_batch_size
+            if info.is_main:
+                os.makedirs(os.path.join(args.output_dir, "diagnostics"), exist_ok=True)
+                with open(os.path.join(args.output_dir, "diagnostics", "memory_fit.json"), "w") as f:
+                    json.dump(fit, f, indent=1)
 
     # ---------------------------------------------------------------------------------- schedule
     alternate = sampler is not None and objective is not None

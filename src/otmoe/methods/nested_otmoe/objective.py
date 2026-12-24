@@ -363,8 +363,27 @@ class NestedOTMoEObjective(AlignObjective):
             out = self._micro_batch(chunk)
             return out.pop("loss"), out
 
-        return accumulate_with_oom_retry(items, self.args.align_micro_batch_size, self.params, run,
-                                         self.METRICS, self.args.align_min_micro_batch_size)
+        m = accumulate_with_oom_retry(items, self.args.align_micro_batch_size, self.params, run,
+                                      self.METRICS, self.args.align_min_micro_batch_size)
+        if 0 < m["micro_batch_size"] < min(self.args.align_micro_batch_size, len(items)):
+            # an OOM happened: keep the smaller micro-batch instead of failing again on every step
+            self.args.align_micro_batch_size = int(m["micro_batch_size"])
+            logger.warning(f"{self.name}: micro-batch lowered to {self.args.align_micro_batch_size} for the rest of the run")
+        return m
+
+    # memory probe: target + English + every anchor sentence of the item is forwarded
+    def worst_case_items(self, m):
+        from otmoe.training.objective import heaviest_items
+
+        items = [(self.records[self.item_rec[i]], self.languages[self.item_tgt[i]]) for i in range(len(self.item_rec))]
+
+        def texts(it):
+            rec, t = it
+            return [rec[t]] + [rec[a] for a in self._anchors(t, rec) if a in rec]
+        return heaviest_items(items, self.ctx.tokenizer, self.args.align_max_length, m, texts)
+
+    def micro_loss(self, chunk):
+        return self._micro_batch(chunk)["loss"]
 
     def describe(self) -> Dict:
         return {"languages": self.languages, "ot_layers": self.ot_layers, "macro": asdict(macro_config(self.args))}

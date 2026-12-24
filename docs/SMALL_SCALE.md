@@ -88,19 +88,56 @@ Mỗi job (align, fine-tune, đánh giá) chạy trên **một** GPU 80 GB. Batc
 | Fine-tune XNLI/PAWS-X/POS/NER (max 256 token) | micro 64 = cả batch, không tích luỹ gradient | micro 32 (2 lượt/bước) |
 | Fine-tune SQuAD/TyDiQA (cửa sổ 384 token) | micro 32 | micro 16 |
 | Đánh giá XTREME (test sắp xếp theo độ dài) | 256 (QA 128) | 128 (QA 64) |
-| Zero-shot (XCOPA, XStoryCloze, MMMLU, MMLU) | 32 | 16 |
+| Zero-shot (XCOPA, XStoryCloze, MMMLU, MMLU) | 64 dòng, ≤ 64k token/batch | 32 dòng, ≤ 32k token |
 | Representation (Tatoeba, BUCC) / diagnose | 128 / 64 | 64 / 32 |
 
 Các cơ chế tiết kiệm thời gian đã bật sẵn:
 - **Gom batch theo độ dài** (`group_by_length`, như HF Trainer): ít padding hơn nhiều so với batch ngẫu nhiên.
 - **Early stopping** theo English dev (patience 2, POS/NER 3).
-- **OOM chỉ tốn một bước**: micro-batch bị OOM được giảm một nửa, bước đó làm lại, và kích thước mới **được giữ**
-  cho phần còn lại của job, nên không OOM lặp lại ở mỗi bước. Với fine-tune, kết quả không đổi (tích luỹ chính
-  xác). Với align, micro-batch nhỏ hơn làm **đổi hàm mục tiêu**, nên đây là sai khác protocol. Nó được ghi vào
-  `DONE.json` (`budget.protocol_deviation`) và đánh dấu trong bảng "Alignment budget actually used" của
-  `report.md`. Với cấu hình 80 GB thì không nên xảy ra; nếu xảy ra, báo lại cho nhóm.
-- `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` được đặt sẵn cho mọi job, để tránh OOM giả do phân mảnh bộ
-  nhớ khi độ dài batch thay đổi.
+- **Zero-shot nhanh, điểm không đổi**: logits chỉ được tính ở vị trí của đáp án (`logits_to_keep`), không phải
+  toàn bộ từ vựng × mọi vị trí. Câu hỏi có đáp án 1 token (MMLU/MMMLU: " A"…" D") chỉ cần 1 lượt forward thay vì
+  4. Batch được gom theo ngân sách token. Test so khớp điểm với cách tính cũ (`tests/test_eval_speed.py`).
+- **Đánh giá chạy batch dài nhất trước** (XTREME, zero-shot, representation): nếu một batch quá lớn thì nó bị
+  chia nhỏ ngay từ đầu job, không phải sau vài giờ chạy.
+
+### 4.2 Không OOM: mỗi job tự căn bộ nhớ trước khi train
+
+Ba lớp bảo vệ, tất cả bật sẵn, không cần cấu hình:
+
+1. **Trần bộ nhớ theo phần GPU được chia.** Bộ chia việc đặt `OTMOE_GPU_SHARE` cho mỗi job: 1.0 với job chiếm
+   trọn GPU (align), `1/slots_per_gpu` (trừ 2% dự phòng) với job chia GPU. Mỗi script gọi
+   `torch.cuda.set_per_process_memory_fraction` theo giá trị đó. Vì vậy hai job fine-tune trên cùng một GPU
+   không thể lấn bộ nhớ của nhau: job nào vượt phần của mình thì OOM ở job đó (và được xử lý ở bước 3), job
+   kia không bị ảnh hưởng.
+2. **Dò bộ nhớ trước khi train** (`src/otmoe/utils/memory.py`). Trước bước đầu tiên, job chạy thử forward +
+   backward với micro-batch **nặng nhất** (các mẫu dài nhất của tập train, cắt ở `max_length`; Nested-OTMoE tính
+   cả câu anchor). Đỉnh bộ nhớ đo được cộng với trạng thái AdamW phải ≤ 90% phần GPU của job. Nếu không vừa:
+   - **fine-tune**: giảm micro-batch một nửa (kết quả không đổi vì tích luỹ chính xác). Chỉ khi micro-batch đã
+     xuống dưới 1/8 batch mới bật gradient checkpointing.
+   - **align**: bật **gradient checkpointing trước**. Cách này chính xác (cùng loss, cùng gradient, thường chỉ chậm
+     hơn ~30%), nên micro-batch 32 của hàm mục tiêu được giữ nguyên. Chỉ khi checkpointing vẫn không đủ mới giảm
+     micro-batch, và đó là sai khác protocol (bước 3).
+   - Nếu micro-batch 1 có checkpointing vẫn vượt ngân sách, log có cảnh báo `even micro-batch 1 exceeds the
+     budget` và job vẫn chạy tiếp với bước 3. Cấu hình 3B/8B/14B không rơi vào trường hợp này.
+   - Chạy nhiều GPU: mọi rank dùng chung micro-batch nhỏ nhất và cùng bật checkpointing nếu một rank cần.
+
+   Kết quả dò được ghi vào `runs/.../align/<arm>/s42/diagnostics/memory_fit.json` (align) và
+   `train_log.memory_fit` trong `results.json` (fine-tune): micro-batch chọn được, có checkpointing hay không,
+   đỉnh bộ nhớ của từng lần thử, ngân sách GB.
+3. **OOM giữa chừng chỉ tốn một bước** (phòng trường hợp batch thật nặng hơn batch dò, hoặc bộ nhớ bị phân
+   mảnh): micro-batch bị OOM được giảm một nửa, bước đó làm lại, và kích thước mới **được giữ** đến hết job. Với
+   fine-tune, kết quả không đổi. Với align, micro-batch nhỏ hơn làm **đổi hàm mục tiêu**. Điều này (dù xảy ra ở
+   bước dò hay giữa chừng) được ghi vào `DONE.json` (`budget.protocol_deviation`, `gradient_checkpointing`,
+   `probed_micro_batch_size`, `probe_peak_gb`) và đánh dấu trong bảng "Alignment budget actually used" của
+   `report.md`. Với 3B/8B/14B trên 80 GB thì không nên xảy ra; nếu xảy ra, báo lại cho nhóm.
+
+Thêm vào đó, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` được đặt sẵn cho mọi job, để tránh OOM giả do
+phân mảnh bộ nhớ khi độ dài batch thay đổi.
+
+Gradient checkpointing chính xác cho cả 6 arm có huấn luyện: `tests/test_memory_fit.py` so sánh adapter sau
+khi train có và không có checkpointing (khớp nhau). Muốn luôn bật (ví dụ để chừa chỗ cho việc khác trên GPU), đặt
+`gradient_checkpointing: true` trong `configs/protocol/align.yaml` hoặc thêm `--gradient_checkpointing`. Muốn bỏ
+bước dò: `--no_memory_probe` (align) / `memory_probe: false` (fine-tune). Không khuyến khích.
 
 Các giá trị trên là ước lượng theo kích thước mô hình, chưa đo trên máy thật. Sau job fine-tune đầu tiên
 (`--only 'ft/none/xnli/*'`, mục 5), mở `runs/small_granite3b/ft/none/xnli/s42/results.json` và xem
@@ -108,8 +145,8 @@ Các giá trị trên là ước lượng theo kích thước mô hình, chưa �
 
 - `peak_mem_gb`: bộ nhớ đỉnh. Nếu dưới ~35 GB với `slots_per_gpu: 1` thì có thể tăng `batch_scale` lên 1.5–2
   để chạy nhanh hơn. Nếu trên ~35 GB với `slots_per_gpu: 2` thì nên giảm `slots_per_gpu` xuống 1.
-- `micro_batch_size_final` nhỏ hơn micro-batch cấu hình nghĩa là đã OOM. Nên giảm `batch_scale` để khỏi mất
-  bước đầu tiên ở mọi job.
+- `memory_fit.micro` / `micro_batch_size_final` nhỏ hơn micro-batch cấu hình nghĩa là bước dò hoặc một OOM đã
+  giảm micro-batch. Fine-tune vẫn đúng, nhưng nên giảm `batch_scale` để khỏi tốn bước dò ở mọi job.
 - `train_seconds`: thời gian fine-tune, dùng để ước lượng toàn bộ plan.
 
 Báo lại ba con số này cho nhóm.
@@ -128,16 +165,29 @@ nohup python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml > run
 tail -f runs/small_granite3b.out
 ```
 
-Thứ tự job được tự xếp theo phụ thuộc:
+Job chạy **theo từng stage**: stage sau chỉ bắt đầu khi mọi job GPU của stage trước đã kết thúc (xong, lỗi hoặc
+bị bỏ qua). Trong một stage, các job được chia song song cho mọi GPU:
 
 ```
-align/<arm>/s42  (7 job, mỗi job một GPU)  ──►  represent/<arm>, zeroshot/<arm>, ft/<arm>/<task>  (6 task)
-align/nested_otmoe ──► diag/nested_otmoe   (hình hỗn hợp anchor, OT plan mẫu, OT trước/sau)
-ft/none/xnli ──► select/{router_steering,incline} ──► ftint/<inf>/<task>
-zsselect/<inf> ──► zeroshot/<inf>
-mọi represent/* + diag/* xong ──► collect/represent ──► push lên repo kết quả (t-SNE mọi baseline, diagnostics)
-mọi job xong (kể cả job lỗi)  ──► collect           ──► push bản cuối (ghi đè <tag>/ trên repo kết quả)
+Stage 1  align/<arm>/s42                     7 job, mỗi job nguyên 1 GPU
+Stage 2  represent/<arm>, diag/nested_otmoe  8 + 1 job; xong thì collect/represent push hình biểu diễn (chạy CPU,
+                                              không giữ chân stage 3)
+Stage 3  ft/<arm>/<task>                     8 arm x 6 task; ft/none/xnli -> select/{router_steering,incline}
+                                              -> ftint/<inf>/<task>
+Stage 4  zsselect/<inf> -> zeroshot/<arm>    XCOPA, XStoryCloze, MMMLU, MMLU-en
+Stage 5  collect                             bảng + hình cuối, push lên repo kết quả (ghi đè <tag>/)
 ```
+
+Log in `[stage] k: ...` mỗi khi sang stage mới. Các lệnh hay dùng:
+
+```bash
+python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1      # chỉ stage 1, xem kết quả
+python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 2,3    # tiếp stage 2 rồi 3
+python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml                 # mọi stage còn lại
+python scripts/run_plan.py --plan ... --no_stage_barrier   # cho các stage chạy chồng lên nhau (theo phụ thuộc)
+```
+
+Với `--stages`, job cần kết quả của một stage chưa chạy sẽ bị bỏ qua (có in ra). Chạy lại đúng lệnh là resume.
 
 Tổng khoảng 89 job cho mỗi seed. Ngân sách: align 5 epoch (≈ 6.1k bước, batch 64); fine-tune theo số epoch của
 XTREME (XNLI/PAWS-X 5, POS/NER 10, QA 3), batch 64, có early stopping theo English dev. Ước lượng thô (chưa đo trên máy
@@ -149,8 +199,8 @@ Hãy báo lại thời gian của job align đầu tiên để nhóm ước lư�
 
 `run_plan.py` tự xếp hàng và tự chạy song song, không cần sửa gì khi số GPU thay đổi:
 
-- Một job được chạy **ngay khi** các job nó phụ thuộc đã xong **và** có chỗ trống trên GPU. Job khác nằm trong
-  hàng đợi.
+- Trong stage đang chạy, một job được chạy **ngay khi** các job nó phụ thuộc đã xong **và** có chỗ trống trên
+  GPU. Job khác nằm trong hàng đợi.
 - Mỗi job align chiếm **nguyên một GPU**. Job fine-tune và đánh giá chiếm `1/slots_per_gpu` GPU, ví dụ hai job
   3B chia nhau một GPU.
 - Thứ tự ưu tiên: align trước (đường găng), sau đó fine-tune, rồi đến đánh giá.
@@ -161,9 +211,13 @@ Ví dụ với plan 3B (7 arm align, `slots_per_gpu: 2`):
 
 | Số GPU | Diễn biến |
 |---|---|
-| 2 | 2 job align chạy song song, 5 job chờ. Mỗi khi một GPU rảnh, job align kế tiếp chạy, rồi đến fine-tune/đánh giá |
-| 3 | 3 job align song song, 4 job chờ |
-| 8 | 7 job align song song. GPU thứ 8 chạy ngay các job của arm `none` (fine-tune, đánh giá, chọn cấu hình cho Router Steering/INCLINE) |
+| 2 | Stage 1: 2 job align song song, 5 job chờ (4 lượt; lượt cuối chỉ 1 job). Stage 2–4: 4 job cùng lúc (2 GPU × 2 slot) |
+| 3 | Stage 1: 3 job align song song (3 lượt). Stage 2–4: 6 job cùng lúc |
+| 8 | Stage 1: 7 job align song song, GPU thứ 8 chờ. Stage 2–4: 16 job cùng lúc |
+
+Rào chắn giữa các stage làm một ít GPU ngồi chờ ở cuối mỗi stage, ví dụ lượt align cuối với 2 GPU. Đổi lại, mỗi
+stage xong là có kết quả hoàn chỉnh để kiểm tra trước khi tốn compute cho stage sau. Muốn tận dụng tối đa GPU thì
+dùng `--no_stage_barrier`.
 
 Chạy linh hoạt:
 
@@ -218,9 +272,10 @@ variants:
   `resume_from_checkpoint: auto` trong `configs/protocol/align.yaml`).
 - Muốn chạy lại một job: xoá thư mục output của nó (ví dụ `rm -r runs/small_granite3b/ft/afp/xnli/s42`) rồi chạy
   lại lệnh.
-- OOM: micro-batch tự giảm một nửa và giữ nguyên kích thước mới đến hết job (mục 4.1). Dòng
-  `micro-batch lowered to ...` trong log cho biết điều này đã xảy ra. Fine-tune: kết quả không đổi. Align: bị đánh
-  dấu là sai khác protocol trong `report.md`.
+- OOM: trước khi train, job đã dò bộ nhớ và tự chọn micro-batch / gradient checkpointing (mục 4.2, dòng
+  `memory probe: ...` trong log). Nếu vẫn OOM giữa chừng, micro-batch tự giảm một nửa và giữ nguyên kích thước mới
+  đến hết job. Dòng `micro-batch lowered to ...` trong log cho biết điều này đã xảy ra. Fine-tune: kết quả
+  không đổi. Align: bị đánh dấu là sai khác protocol trong `report.md`.
 - Resume Nested-OTMoE: hỗn hợp anchor của lần chạy trước (`mixture/mixture_initial.json`) được dùng lại, không
   dò lại trên mô hình đã train dở. Vì vậy một run bị ngắt rồi resume vẫn tương đương một run liên tục.
 - Push Hub lỗi: job align vẫn ghi `DONE.json` với `adapter_hub: null`, và các bước sau dùng adapter local
@@ -247,8 +302,9 @@ python scripts/run_plan.py --plan configs/plans/large_qwen15moe.yaml    # Qwen1.
 - Kết quả nằm trong `runs/mid_marco8b/` và `runs/large_qwen15moe/`, được push lên cùng repo kết quả dưới tag
   `marco8b/` và `qwen15moe/`.
 - Backbone 17B (`ATH-MaaS/Marco-Mini-Base`): đặt `batch_scale: 0.25`.
-- Backbone 30B (`Qwen3-30B-A3B`, 61 GB bf16) **không vừa** một GPU 80 GB khi có LoRA trên mọi expert. Tăng
-  `align_gpus` cũng không giúp, vì DDP nhân bản mô hình chứ không chia nhỏ mô hình.
+- Backbone 30B (`Qwen3-30B-A3B`, 61 GB bf16) **không vừa** một GPU 80 GB khi có LoRA trên mọi expert: riêng trọng
+  số đã chiếm gần hết GPU, nên job hỏng ngay lúc nạp mô hình, bước dò không cứu được. Tăng `align_gpus` cũng
+  không giúp, vì DDP nhân bản mô hình chứ không chia nhỏ mô hình.
 
 ## 9. Kết quả
 

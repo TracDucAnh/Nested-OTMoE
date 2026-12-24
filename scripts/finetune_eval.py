@@ -109,6 +109,9 @@ def main(argv=None):
     cfg = scale_batches(cfg, a.batch_scale)
     os.makedirs(a.out_dir, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    from otmoe.utils.memory import apply_gpu_share
+
+    apply_gpu_share(device)                       # this job's share of the GPU (OTMOE_GPU_SHARE, set by run_plan)
     meta_path = os.path.join(a.load_dir, "finetuned.pt") if a.load_dir else None
     if meta_path:  # an inference-time arm evaluates the no-alignment model: same base, same task
         meta = torch.load(meta_path, map_location="cpu")["meta"]

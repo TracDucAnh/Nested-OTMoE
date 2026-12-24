@@ -15,26 +15,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 
-@pytest.fixture(scope="module")
-def clean(tiny, tmp_path_factory):
-    from fixtures_clean import ALIGN_CONFIG, FT_CONFIG, make_tiny_granite, make_xtreme
-
-    from otmoe.align.data import build_alignment_set, save_alignment_set
-
-    root = tmp_path_factory.mktemp("clean")
-    data = tiny["data"]
-    obj = build_alignment_set(os.path.join(data, "processed_alignment"), ["flores", "ntrex", "ted"],
-                              ["eng_Latn", "deu_Latn", "fra_Latn", "vie_Latn", "zho_Hans"], 6, 42)
-    align_set = str(root / "align_set.json")
-    save_alignment_set(obj, align_set)
-    # no align_data_dir: Nested-OTMoE must probe the shared alignment set only (same data as every arm)
-    (root / "align.yaml").write_text(ALIGN_CONFIG + "align_data_dir: /nonexistent\n")
-    (root / "ft.yaml").write_text(FT_CONFIG)
-    return {"root": str(root), "model": tiny["model"], "data": data, "align_set": align_set,
-            "xtreme": make_xtreme(str(root)), "granite": make_tiny_granite(str(root / "granite"), tiny["model"]),
-            "align_cfg": str(root / "align.yaml"), "ft_cfg": str(root / "ft.yaml")}
-
-
 def _align(c, method, model, out):
     import align
 
@@ -210,8 +190,9 @@ def test_batch_knobs_and_sticky_oom(monkeypatch):
     feats = [{"input_ids": [1] * (1 + i % 7)} for i in range(64)]
     log = ft.train(model, feats, lambda: 1.0, {"batch_size": 16, "micro_batch_size": 16, "epochs": 1, "lr": 0.1},
                    0, "cpu", 0)
-    assert log["micro_batch_size_final"] == 4
-    assert calls.count(16) == 1 and calls.count(8) == 1 and calls.count(4) == 16   # 1 OOM + 1 OOM, then 4 x 4 steps
+    assert log["micro_batch_size_final"] == 4 and log["memory_fit"]["micro"] == 4
+    # the memory probe finds micro 4 BEFORE training (16 OOM, 8 OOM, 4 ok); then no step OOMs: 4 steps x 4 chunks
+    assert calls.count(16) == 1 and calls.count(8) == 1 and calls.count(4) == 1 + 16
 
     # plans pass batch_scale to fine-tuning and scaled batch sizes to the evaluation jobs
     plan = load_plan(os.path.join(ROOT, "configs", "plans", "large_qwen15moe.yaml"))
@@ -219,4 +200,4 @@ def test_batch_knobs_and_sticky_oom(monkeypatch):
     ftc = jobs["ft/none/xnli/s42"].build()
     assert ftc[ftc.index("--batch_scale") + 1] == "0.5"
     zsc = jobs["zeroshot/none/s42"].build()
-    assert zsc[zsc.index("--batch_size") + 1] == "16"
+    assert zsc[zsc.index("--batch_size") + 1] == "32"            # EVAL_BATCH["zeroshot"] 64 x 0.5

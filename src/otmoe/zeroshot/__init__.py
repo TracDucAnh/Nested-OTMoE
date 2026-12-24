@@ -121,20 +121,36 @@ def subsample(items: List[dict], n: Optional[int], seed: int) -> List[dict]:
 # ----------------------------------------------------------------------------------------------- scoring
 @torch.no_grad()
 def score_items(model, tokenizer, items: Sequence[dict], device, batch_size: int = 16, max_length: int = 2048,
-                before_forward: Optional[Callable[[dict], None]] = None) -> List[Optional[int]]:
-    """Predicted choice per item (None if the item OOMs even alone). Each (prompt + choice) row is scored by the
-    mean log-probability of the choice tokens. `before_forward(batch)` receives {"ctx_last": LongTensor[N]} = index
-    of the last prompt token of every row (INCLINE intervenes there)."""
-    rows = []
+                before_forward: Optional[Callable[[dict], None]] = None,
+                max_batch_tokens: Optional[int] = None, return_scores: bool = False):
+    """Predicted choice per item (None if the item OOMs even alone). A choice is scored by the mean log-probability
+    of its tokens given the prompt. `before_forward(batch)` receives {"ctx_last": LongTensor[N]} = index of the last
+    prompt token of every row (INCLINE intervenes there).
+
+    Efficiency (same scores as scoring every (prompt + choice) row on the full vocabulary at every position):
+      * logits are computed only at the positions that predict choice tokens (`logits_to_keep`), not [B, T, V];
+      * an item whose choices are all ONE token appended to the prompt (MMLU-style " A"/" B"/...) is a single row:
+        the prompt is run once and every choice is read from the same next-token distribution;
+      * rows are length-sorted and batched under a token budget (batch_size rows, max_batch_tokens tokens)."""
+    prompts = [it["prompt"] for it in items]
+    p_tok = tokenizer(prompts, add_special_tokens=False)["input_ids"]
+    full_texts = [it["prompt"] + c for it in items for c in it["choices"]]
+    f_tok = tokenizer(full_texts, add_special_tokens=False)["input_ids"] if full_texts else []
+    rows = []          # (item, ids, ctx, cand) ; cand = list of token ids (single-token row) or None
+    k = 0
     for i, it in enumerate(items):
-        p_ids = tokenizer(it["prompt"], add_special_tokens=False)["input_ids"]
-        for c in it["choices"]:
-            c_ids = tokenizer(it["prompt"] + c, add_special_tokens=False)["input_ids"][len(p_ids):]
-            ids = (p_ids + c_ids)[-max_length:]
-            ctx = max(1, len(ids) - len(c_ids))
-            rows.append((i, ids, ctx))
-    order = sorted(range(len(rows)), key=lambda r: len(rows[r][1]))
-    pad = tokenizer.pad_token_id
+        p_ids = p_tok[i]
+        c_list = [f_tok[k + j][len(p_ids):] for j in range(len(it["choices"]))]
+        k += len(it["choices"])
+        if c_list and all(len(c) == 1 for c in c_list):
+            ids = p_ids[-(max_length - 1):] if max_length > 1 else p_ids[-1:]
+            rows.append((i, ids, len(ids), [c[0] for c in c_list]))
+        else:
+            for c_ids in c_list:
+                ids = (p_ids + c_ids)[-max_length:]
+                rows.append((i, ids, max(1, len(ids) - len(c_ids)), None))
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    budget = max_batch_tokens or batch_size * 1024
 
     def run(idx):
         T = max(len(rows[r][1]) for r in idx)
@@ -145,25 +161,54 @@ def score_items(model, tokenizer, items: Sequence[dict], device, batch_size: int
             mask[j, :len(rows[r][1])] = 1
         ids, mask = ids.to(device), mask.to(device)
         ctx = torch.tensor([rows[r][2] for r in idx], device=device)
+        real = mask.sum(1)
         if before_forward is not None:
             before_forward({"ctx_last": ctx - 1, "attention_mask": mask})
-        logits = model(input_ids=ids, attention_mask=mask, use_cache=False).logits[:, :-1].float()
-        lp = F.log_softmax(logits, -1).gather(-1, ids[:, 1:, None]).squeeze(-1)
-        pos = torch.arange(T - 1, device=device)[None]
-        sel = (pos >= ctx[:, None] - 1) & (pos < mask.sum(1, keepdim=True) - 1)
-        mean = (lp * sel).sum(1) / sel.sum(1).clamp_min(1)
-        return mean.cpu().tolist()
+        # positions whose next-token distribution is needed: [ctx-1, real-1) (multi-token) or ctx-1 (single-token)
+        need = []
+        for j, r in enumerate(idx):
+            c, n = int(ctx[j]), int(real[j])
+            need.append([c - 1] if rows[r][3] is not None else list(range(c - 1, n - 1)))
+        keep = sorted({q for ps in need for q in ps})
+        col = {q: m for m, q in enumerate(keep)}
+        logits = model(input_ids=ids, attention_mask=mask, use_cache=False,
+                       logits_to_keep=torch.tensor(keep, device=device)).logits          # [B, K, V]
+        lsm = F.log_softmax(logits.float(), -1)
+        out = []
+        for j, r in enumerate(idx):
+            if rows[r][3] is not None:
+                out.append(lsm[j, col[need[j][0]], rows[r][3]].tolist())
+            else:
+                cols = torch.tensor([col[q] for q in need[j]], device=device)
+                tgt = ids[j, torch.tensor(need[j], device=device) + 1]
+                out.append(float(lsm[j, cols].gather(-1, tgt[:, None]).mean()) if need[j] else float("-inf"))
+        return out
 
+    order = sorted(range(len(rows)), key=lambda r: len(rows[r][1]))
+    batches, cur, cur_max = [], [], 0
+    for r in order:
+        L = len(rows[r][1])
+        if cur and (len(cur) + 1 > batch_size or (len(cur) + 1) * max(cur_max, L) > budget):
+            batches.append(cur)
+            cur, cur_max = [], 0
+        cur.append(r)
+        cur_max = max(cur_max, L)
+    if cur:
+        batches.append(cur)
     scores = [None] * len(rows)
-    for s in range(0, len(order), batch_size):
-        idx = order[s:s + batch_size]
+    for idx in reversed(batches):              # heaviest batch first: a memory problem shows (and is split) at once
         for r, v in zip(idx, run_oom_safe(idx, run)):
             scores[r] = v
     per_item: Dict[int, List] = {}
-    for (i, _, _), v in zip(rows, scores):
-        per_item.setdefault(i, []).append(v)
+    for (i, _, _, cand), v in zip(rows, scores):
+        if cand is not None:
+            per_item[i] = [None] * len(cand) if v is None else list(v)
+        else:
+            per_item.setdefault(i, []).append(v)
     preds = []
     for i in range(len(items)):
-        v = per_item[i]
+        v = per_item.get(i, [None])
         preds.append(None if any(x is None for x in v) else int(np.argmax(v)))
+    if return_scores:
+        return preds, [per_item.get(i) for i in range(len(items))]
     return preds

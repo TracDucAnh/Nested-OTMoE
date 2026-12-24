@@ -88,6 +88,17 @@ class SharedSetObjective(AlignObjective):
     def start_epoch(self, epoch: int, n_steps: int) -> None:
         self.batches = self.plan.epoch_batches(epoch, n_steps)
 
+    # memory probe (training/objective.py AlignObjective.fit_memory): the longest English + target pairs
+    def worst_case_items(self, m):
+        from otmoe.training.objective import heaviest_items
+
+        pairs = [(self.records[ri], t) for ri, t in self.items]
+        return heaviest_items(pairs, self.ctx.tokenizer, 2 * self.args.align_max_length, m,
+                              lambda it: [it[0][ENGLISH], it[0][it[1]]])
+
+    def micro_loss(self, chunk):
+        return self.loss(chunk)[0]
+
     def step(self, k: int) -> Dict[str, float]:
         items = [(self.records[self.items[i][0]], self.items[i][1]) for i in self.batches[k].tolist()]
         m = accumulate_with_oom_retry(items, self.args.align_micro_batch_size, self.params, self.loss,

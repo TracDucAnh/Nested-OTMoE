@@ -130,3 +130,41 @@ def test_variants_and_slicing(tmp_path):
     ids = [l.split()[1] for l in r.stdout.splitlines() if l.startswith("[todo]")]
     assert "align/nested_otmoe_lot05/s42" in ids and "ft/none/xnli/s42" in ids and "ftint/router_steering/xnli/s42" in ids
     assert not any(i.startswith("align/midalign") or "/pawsx/" in i or "incline" in i for i in ids)
+
+
+@pytest.mark.parametrize("n_gpus", [2, 3])
+def test_staged_scheduling_runs_stage_by_stage(tmp_path, n_gpus):
+    """Default: a stage starts only after every GPU job of earlier stages ended; inside a stage, all GPUs are used."""
+    events = str(tmp_path / "events.jsonl")
+    jobs = make_jobs(str(tmp_path / "run"), events, slots=2)
+    for t in ("p", "q", "r"):     # stage-4 jobs without dependencies: would start early without the barrier
+        out = str(tmp_path / "run" / f"zeroshot_{t}")
+        jobs[f"zeroshot/{t}"] = Job(f"zeroshot/{t}", "zeroshot", out, [],
+                                    lambda out=out: [sys.executable, "-c", WORKER, out, events, "0.5"], units=1)
+    st = schedule(jobs, list(range(n_gpus)), 2, str(tmp_path / "logs"), poll=0.05, lock_dir=str(tmp_path / "locks"),
+                  print_fn=lambda *_: None)
+    assert all(v == "done" for v in st.values())
+    evs = [json.loads(l) for l in open(events)]
+    by_job = {jobs[j].out_dir: jobs[j].stage for j in jobs}
+    start = defaultdict(list)
+    end = defaultdict(list)
+    for e in evs:
+        (start if e["ev"] == "start" else end)[by_job[e["job"]]].append(e["t"])
+    stages = sorted(start)
+    assert stages == [1, 3, 4]
+    for a, b in zip(stages, stages[1:]):
+        assert max(end[a]) <= min(start[b]) + 1e-3, (a, b)
+    _, peak = check_capacity(events)
+    assert set(peak) == {str(g) for g in range(n_gpus)} and max(peak.values()) <= 1.0 + 1e-6
+
+
+def test_without_barrier_stages_overlap(tmp_path):
+    events = str(tmp_path / "events.jsonl")
+    jobs = make_jobs(str(tmp_path / "run"), events, slots=2)
+    schedule(jobs, [0, 1, 2], 2, str(tmp_path / "logs"), poll=0.05, lock_dir=str(tmp_path / "locks"),
+             print_fn=lambda *_: None, staged=False)
+    evs = [json.loads(l) for l in open(events)]
+    stage = {jobs[j].out_dir: jobs[j].stage for j in jobs}
+    last_align_end = max(e["t"] for e in evs if e["ev"] == "end" and stage[e["job"]] == 1)
+    first_ft_start = min(e["t"] for e in evs if e["ev"] == "start" and stage[e["job"]] == 3)
+    assert first_ft_start < last_align_end          # ft/none/* overlaps the last alignment job

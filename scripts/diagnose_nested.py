@@ -301,6 +301,9 @@ def main(argv=None):
                              for t in mix.languages if mix.weights.get(t)}
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    from otmoe.utils.memory import apply_gpu_share
+
+    apply_gpu_share(device)                       # this job's share of the GPU (OTMOE_GPU_SHARE, set by run_plan)
     tok = load_tokenizer(a.model)
     model = attach_adapter(load_model(a.model, a.dtype, device=device), a.adapter)
     model.eval()

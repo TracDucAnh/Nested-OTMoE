@@ -54,6 +54,9 @@ def main(argv=None):
     set_seed(a.seed)
     os.makedirs(a.out_dir, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    from otmoe.utils.memory import apply_gpu_share
+
+    apply_gpu_share(device)                       # this job's share of the GPU (OTMOE_GPU_SHARE, set by run_plan)
     tok = load_tokenizer(a.model)
     lm = load_backbone(a.model, a.init_adapter, a.dtype, device=device, attn_implementation=a.attn_implementation,
                        revision=a.adapter_revision)

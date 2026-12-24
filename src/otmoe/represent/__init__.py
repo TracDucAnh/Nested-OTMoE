@@ -26,44 +26,49 @@ EPS = 1e-12
 @torch.no_grad()
 def encode(lm, tokenizer, texts: Sequence[str], device, batch_size: int = 32, max_length: int = 128,
            route: bool = False):
-    """-> (pooled [L+1, N, H] float32 cpu, routing {layer: [N, E]} float64 or None)."""
+    """-> (pooled [L+1, N, H] float32 cpu, routing {layer: [N, E]} float64 or None).
+    Longest texts first; a batch that runs out of memory is split in half (run_oom_safe)."""
+    from otmoe.evaluation.scoring import run_oom_safe
+
     decoder = get_decoder(lm)
     gates = get_router_gates(lm) if route else {}
     side = tokenizer.padding_side
     tokenizer.padding_side = "right"
-    pooled, routes = [], {l: [] for l in gates}
-    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    order = sorted(range(len(texts)), key=lambda i: -len(texts[i]))
+    pooled: Dict[int, torch.Tensor] = {}
+    routes: Dict[int, Dict[int, torch.Tensor]] = {l: {} for l in gates}
+
+    def run(idx):
+        enc = tokenizer([texts[i] for i in idx], return_tensors="pt", padding=True, truncation=True,
+                        max_length=max_length, add_special_tokens=False).to(device)
+        m = enc["attention_mask"]
+        with RouterTap(gates, gates.keys()) as tap:
+            out = decoder(input_ids=enc["input_ids"], attention_mask=m, output_hidden_states=True, use_cache=False)
+        w = (m / m.sum(1, keepdim=True).clamp_min(1)).unsqueeze(-1).float()
+        hs = torch.stack([(h.float() * w).sum(1) for h in out.hidden_states]).cpu()      # [L+1, B, H]
+        rq = {}
+        for l in gates:
+            p = torch.softmax(tap.logits[l].float(), -1)                                  # [B*T, E]
+            p = p.reshape(m.shape[0], m.shape[1], -1) * m.unsqueeze(-1)
+            rq[l] = (p.sum(1) / m.sum(1, keepdim=True).clamp_min(1)).double().cpu()
+        return [(hs[:, j], {l: rq[l][j] for l in gates}) for j in range(len(idx))]
+
     try:
         for s in range(0, len(order), batch_size):
             idx = order[s:s + batch_size]
-            enc = tokenizer([texts[i] for i in idx], return_tensors="pt", padding=True, truncation=True,
-                            max_length=max_length, add_special_tokens=False).to(device)
-            m = enc["attention_mask"]
-            with RouterTap(gates, gates.keys()) as tap:
-                out = decoder(input_ids=enc["input_ids"], attention_mask=m, output_hidden_states=True, use_cache=False)
-            w = (m / m.sum(1, keepdim=True).clamp_min(1)).unsqueeze(-1).float()
-            hs = torch.stack([(h.float() * w).sum(1) for h in out.hidden_states])     # [L+1, B, H]
-            pooled.append((hs.cpu(), idx))
-            for l in gates:
-                p = torch.softmax(tap.logits[l].float(), -1)                          # [B*T, E]
-                p = p.reshape(m.shape[0], m.shape[1], -1) * m.unsqueeze(-1)
-                routes[l].append(((p.sum(1) / m.sum(1, keepdim=True).clamp_min(1)).double().cpu(), idx))
+            for i, res in zip(idx, run_oom_safe(idx, run)):
+                if res is None:
+                    raise RuntimeError(f"text {i} does not fit in memory even alone (max_length={max_length})")
+                pooled[i] = res[0]
+                for l in gates:
+                    routes[l][i] = res[1][l]
     finally:
         tokenizer.padding_side = side
     N = len(texts)
-    H = pooled[0][0]
-    emb = torch.zeros(H.shape[0], N, H.shape[2])
-    for hs, idx in pooled:
-        emb[:, idx] = hs
+    emb = torch.stack([pooled[i] for i in range(N)], dim=1)                             # [L+1, N, H]
     rout = None
     if route:
-        rout = {}
-        for l, chunks in routes.items():
-            E = chunks[0][0].shape[1]
-            arr = torch.zeros(N, E, dtype=torch.float64)
-            for q, idx in chunks:
-                arr[idx] = q
-            rout[l] = arr
+        rout = {l: torch.stack([routes[l][i] for i in range(N)]) for l in gates}
     return emb, rout
 
 

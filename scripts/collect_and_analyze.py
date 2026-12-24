@@ -513,16 +513,19 @@ def write_report(S, arms, out_dir):
         L.append("\n## Alignment budget actually used\n")
         L.append("Every trained arm has the same items, order, optimizer steps and batch; compute per step differs "
                  "by method (number of forwards, Nested-OTMoE probing and anchors), so claims are under an equal "
-                 "item/step budget, not equal FLOPs. A smaller micro-batch than configured (OOM) changes the "
-                 "alignment objective and is flagged.\n")
-        L.append("| Run | Optimizer steps | Wall-clock (h) | Min micro-batch / configured | Items skipped (OOM) | "
-                 "Deviation |\n|---|---|---|---|---|---|")
+                 "item/step budget, not equal FLOPs. A smaller micro-batch than configured (memory probe or OOM) "
+                 "changes the alignment objective and is flagged. Gradient checkpointing (chosen by the memory "
+                 "probe) leaves the result unchanged and only adds wall-clock time.\n")
+        L.append("| Run | Optimizer steps | Wall-clock (h) | Min micro-batch / configured | Grad. checkpointing | "
+                 "Probe peak (GB) | Items skipped (OOM) | Deviation |\n|---|---|---|---|---|---|---|---|")
         for run, b in sorted(S["align_budget"].items()):
             if not b:
                 continue
             mb = b.get("min_micro_batch_size")
             L.append(f"| {run} | {b.get('optimizer_steps')} | {fmt(b.get('wall_clock_hours'), nd=2)} | "
-                     f"{fmt(mb, nd=1)} / {b.get('configured_micro_batch_size')} | {b.get('items_skipped_oom')} | "
+                     f"{fmt(mb, nd=1)} / {b.get('configured_micro_batch_size')} | "
+                     f"{'yes' if b.get('gradient_checkpointing') else 'no'} | {fmt(b.get('probe_peak_gb'), nd=1)} | "
+                     f"{b.get('items_skipped_oom')} | "
                      f"{'**yes**' if b.get('protocol_deviation') else 'no'} |")
     L.append("\n## Significance (hierarchical paired bootstrap over every shared seed and the test items)\n")
     L.append("| Dataset | Comparison | Δ (seed mean) | 95% CI | p (one-sided) | Δ per seed |\n|---|---|---|---|---|---|")

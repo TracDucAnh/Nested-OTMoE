@@ -117,5 +117,47 @@ class AlignObjective:
     def after_step(self, global_step: int) -> None:
         pass
 
+    # ---------------------------------------------------------------------------- memory (utils/memory.py)
+    def worst_case_items(self, m: int) -> Optional[list]:
+        """The m items of the heaviest micro-batch this objective can see (None: no probe)."""
+        return None
+
+    def micro_loss(self, chunk) -> torch.Tensor:
+        raise NotImplementedError
+
+    def fit_memory(self, model, device) -> Optional[Dict]:
+        """Probe the worst-case micro-batch before training. The alignment micro-batch is part of the objective
+        (in-batch negatives, per-micro-batch means): gradient checkpointing (exact) is tried first; only if that is
+        not enough is the micro-batch lowered (a protocol deviation, visible as micro_batch_size in the logs)."""
+        from otmoe.utils.memory import fit_micro_batch
+
+        micro = int(self.args.align_micro_batch_size)
+        items = self.worst_case_items(micro)
+        if not items:
+            return None
+
+        def make_step(m):
+            return lambda: self.micro_loss(items[:m]).backward()
+
+        res = fit_micro_batch(make_step, micro, self.params, device, model, exact_micro=False)
+        self.args.align_micro_batch_size = res["micro"]
+        return res
+
     def describe(self) -> Dict:
         return {}
+
+
+def heaviest_items(items, tokenizer, max_length: int, m: int, texts_of) -> list:
+    """The m items whose micro-batch is heaviest: score = summed token length (capped at max_length) of the texts
+    the loss forwards for the item (`texts_of(item)` -> list of texts). A character pre-filter keeps it cheap."""
+    if not items:
+        return []
+    chars = [sum(len(t) for t in texts_of(it)) for it in items]
+    pool = sorted(range(len(items)), key=lambda i: -chars[i])[:max(8 * m, m)]
+    scores = []
+    for i in pool:
+        ts = texts_of(items[i])
+        ids = tokenizer(list(ts), add_special_tokens=False)["input_ids"] if ts else []
+        scores.append(sum(min(max_length, len(x)) for x in ids))
+    top = [pool[j] for j in sorted(range(len(pool)), key=lambda j: -scores[j])[:m]]
+    return [items[i] for i in top]

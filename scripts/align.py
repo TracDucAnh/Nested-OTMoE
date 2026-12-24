@@ -50,7 +50,8 @@ def budget_record(args) -> dict:
     deviations caused by OOM (the alignment micro-batch is part of the objective: in-batch negatives, per-micro-
     batch means), so the analysis can flag them."""
     path = os.path.join(args.output_dir, "diagnostics", "train_log.jsonl")
-    rec = {"configured_micro_batch_size": args.align_micro_batch_size, "optimizer_steps": 0,
+    rec = {"configured_micro_batch_size": getattr(args, "_configured_micro_batch_size", args.align_micro_batch_size),
+           "optimizer_steps": 0,
            "min_micro_batch_size": None, "steps_below_configured_micro_batch": 0, "items_skipped_oom": 0,
            "wall_clock_hours": None}
     if not os.path.exists(path):
@@ -64,12 +65,21 @@ def budget_record(args) -> dict:
             mb = r.get("micro_batch_size")
             if mb:   # mean over ranks (the trainer all-reduces metrics): any rank that cut lowers it
                 rec["min_micro_batch_size"] = mb if rec["min_micro_batch_size"] is None else min(rec["min_micro_batch_size"], mb)
-                if mb < min(args.align_micro_batch_size, args.align_batch_size) - 1e-6:
+                if mb < min(rec["configured_micro_batch_size"], args.align_batch_size) - 1e-6:
                     rec["steps_below_configured_micro_batch"] += 1
             rec["items_skipped_oom"] += int(round(r.get("n_skipped") or 0))
     times = [t for t in times if t]
     if len(times) > 1:
         rec["wall_clock_hours"] = round((max(times) - min(times)) / 3600, 3)
+    fit = os.path.join(args.output_dir, "diagnostics", "memory_fit.json")
+    if os.path.exists(fit):
+        with open(fit, encoding="utf-8") as f:
+            mf = json.load(f)
+        rec["gradient_checkpointing"] = mf.get("checkpointing")
+        rec["probed_micro_batch_size"] = mf.get("micro")
+        peaks = [p["peak_gb"] for p in mf.get("probes") or [] if p.get("peak_gb") is not None]
+        rec["probe_peak_gb"] = max(peaks) if peaks else None     # None on CPU (no allocator statistics)
+        rec["budget_gb"] = mf.get("budget_gb")
     rec["protocol_deviation"] = rec["steps_below_configured_micro_batch"] > 0 or rec["items_skipped_oom"] > 0
     return rec
 
@@ -92,6 +102,7 @@ def main(argv=None):
     if method == "nested_otmoe_en" and not args.fixed_anchors:
         args.fixed_anchors = ["eng_Latn"]
 
+    args._configured_micro_batch_size = args.align_micro_batch_size   # the probe / OOM handling may lower it
     train(args, build_align_objective(method))
 
     if int(os.environ.get("RANK", "0")) == 0:

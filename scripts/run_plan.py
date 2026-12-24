@@ -8,8 +8,13 @@
     python scripts/run_plan.py --plan ... --arms midalign,nested_otmoe --tasks xnli,squad   # a slice of the plan
     python scripts/run_plan.py --plan ... --exclude 'zeroshot/*' 'zsselect/*'               # drop jobs (+ dependents)
 
-Jobs are queued and started as soon as their dependencies are done and a GPU share is free (alignment: a whole
-GPU; other jobs: 1/slots_per_gpu). Several run_plan.py processes on one machine share the GPUs through lock files
+Stages run one after the other (default): 1 alignment -> 2 representation + diagnostics -> 3 XTREME fine-tuning
++ evaluation -> 4 zero-shot benchmarks -> 5 final collect. A stage starts when every GPU job of the previous ones
+has finished; inside a stage the jobs are queued and started as soon as their dependencies are done and a GPU share
+is free (alignment: a whole GPU; other jobs: 1/slots_per_gpu), so they run in parallel on all GPUs.
+    python scripts/run_plan.py --plan ... --stages 1          # only stage 1 (later: --stages 2,3 ...)
+    python scripts/run_plan.py --plan ... --no_stage_barrier  # dependency-only scheduling (stages overlap)
+ Several run_plan.py processes on one machine share the GPUs through lock files
 (OTMOE_LOCK_DIR, default <tmp>/otmoe_gpu_locks): e.g. an ablation plan started next to the main plan only uses
 what is free, and a second process of the SAME plan on other GPUs splits the queue with the first (a job running
 in one is never started by the other).
@@ -42,6 +47,10 @@ def main(argv=None):
     p.add_argument("--benchmarks", default=None, help="comma list overriding the plan's zero-shot benchmarks")
     p.add_argument("--lock_dir", default=None, help="GPU lock directory shared by run_plan processes "
                                                      "(default $OTMOE_LOCK_DIR or <tmp>/otmoe_gpu_locks)")
+    p.add_argument("--stages", default=None, help="comma list of stages to run (1 align, 2 represent/diag, "
+                                                   "3 XTREME, 4 zero-shot, 5 collect); earlier stages must be done")
+    p.add_argument("--no_stage_barrier", action="store_true",
+                   help="let stages overlap (a job starts as soon as its own dependencies are done)")
     p.add_argument("--no_hub", action="store_true", help="debug: keep aligned adapters local (no Hub push)")
     p.add_argument("--max_retries", type=int, default=1)
     p.add_argument("--dry_run", action="store_true")
@@ -86,6 +95,19 @@ def main(argv=None):
         sys.exit("align_global_batch must be divisible by align_gpus")
 
     jobs = exclude_jobs(select_jobs(build_jobs(plan, use_hub), a.only), a.exclude)
+    if a.stages:
+        want = {int(x) for x in a.stages.split(",")}
+        kept = {j: job for j, job in jobs.items() if job.stage in want}
+        # a job whose dependency belongs to a stage not run now needs that dependency already done
+        missing = {j: [d for d in job.deps if d not in kept and d in jobs and not jobs[d].is_done()]
+                   for j, job in kept.items()}
+        missing = {j: m for j, m in missing.items() if m and kept[j].kind != "collect"}
+        if missing:
+            print(f"[skip] {len(missing)} job(s) need unfinished jobs of other stages, e.g. "
+                  f"{next(iter(missing))} <- {missing[next(iter(missing))][:3]}")
+        jobs = exclude_jobs(kept, list(missing))
+        for job in jobs.values():
+            job.deps = [d for d in job.deps if d in jobs]
     if not a.dry_run:   # arm -> alignment method, read by collect_and_analyze.py (variants = ablations)
         os.makedirs(plan["run_dir"], exist_ok=True)
         path = os.path.join(plan["run_dir"], "arms.json")
@@ -103,8 +125,9 @@ def main(argv=None):
     log_dir = os.path.join(plan["run_dir"], "logs")
     print(f"plan {a.plan}: {len(jobs)} jobs, GPUs {gpus}, {plan['slots_per_gpu']} slot(s)/GPU, seeds {plan['seeds']}")
     t0 = time.time()
+    staged = not a.no_stage_barrier and plan.get("staged", True)
     status = schedule(jobs, gpus, plan["slots_per_gpu"], log_dir, dry_run=a.dry_run, max_retries=a.max_retries,
-                      lock_dir=a.lock_dir)
+                      lock_dir=a.lock_dir, staged=staged)
     if a.dry_run:
         return
     bad = sorted(j for j, s in status.items() if s in ("failed", "skipped"))

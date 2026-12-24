@@ -102,7 +102,7 @@ cặp (MidAlign, AFP, Hidden-OT) thì dùng cặp (English, t). Nested-OTMoE dù
 | LoRA | r=16, α=32, dropout 0, attention (q,k,v,o) + mọi FFN/expert (gồm expert dạng fused của Granite qua PEFT `target_parameters`, và shared expert), **mọi layer**, **không router** | |
 | Load balancing | λ_LB = 0.01, tính trên mọi layer MoE, ở lượt forward của ngôn ngữ đích, **giống nhau cho mọi arm** | |
 | Seed | 42 (vòng đầu) → 43, 44 (bảng cuối) | |
-| OOM | Micro-batch tự giảm một nửa, tích luỹ gradient chính xác | Kết quả không phụ thuộc vào GPU |
+| Bộ nhớ (GPU 80 GB) | Dò micro-batch nặng nhất trước khi train; không vừa thì bật gradient checkpointing (chính xác) trước, chỉ giảm micro-batch khi vẫn không đủ. OOM giữa chừng: micro-batch giảm một nửa và giữ nguyên | Checkpointing không đổi kết quả (`tests/test_memory_fit.py`). Micro-batch < 32 đổi số in-batch negative, nên được ghi là sai khác (`DONE.json` `budget`, bảng budget trong `report.md`) |
 
 Không arm nào được tăng giảm bước hay dữ liệu. Khác biệt duy nhất là hàm mục tiêu (mục 4).
 
@@ -340,6 +340,9 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
    tập riêng của bài gốc). Prompt task của Router Steering lấy từ split train/validation, không bao giờ từ test.
 9. **Nested-OTMoE**: 200 câu dò mỗi ngôn ngữ lấy từ các bản ghi FLORES **của tập align chung** (cấu hình cũ đọc
    thẳng FLORES trên đĩa, có thể ra ngoài tập chung).
+10. **Bộ nhớ**: arm nào cần gradient checkpointing để vừa GPU 80 GB thì bật cho arm đó (ghi trong
+   `diagnostics/memory_fit.json`). Kết quả không đổi, chỉ thời gian thật tăng. Bảng budget của `report.md` báo
+   thời gian thật, kèm cột `Grad. checkpointing` và `Probe peak (GB)` của từng run.
 
 ## 12. Tài liệu tham khảo
 
