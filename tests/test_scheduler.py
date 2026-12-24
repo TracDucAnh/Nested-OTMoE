@@ -1,0 +1,132 @@
+"""Scheduler: queueing on N GPUs, shared GPU ledger between run_plan processes, no job run twice."""
+
+import json
+import os
+import sys
+import threading
+from collections import defaultdict
+
+import pytest
+
+from otmoe.pipeline import Job, exclude_jobs, schedule
+
+WORKER = r"""
+import json, os, sys, time
+out, events, share = sys.argv[1], sys.argv[2], float(sys.argv[3])
+gpus = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+with open(events, "a") as f:
+    f.write(json.dumps({"job": out, "ev": "start", "t": time.time(), "gpus": gpus, "share": share}) + "\n")
+time.sleep(0.4)
+with open(events, "a") as f:
+    f.write(json.dumps({"job": out, "ev": "end", "t": time.time(), "gpus": gpus, "share": share}) + "\n")
+os.makedirs(out, exist_ok=True)
+open(os.path.join(out, "DONE.json"), "w").write("{}")
+"""
+
+
+def make_jobs(root, events, slots):
+    jobs = {}
+
+    def add(jid, deps, units, gpus=1):
+        out = os.path.join(root, jid)
+        jobs[jid] = Job(jid, jid.split("/")[0], out, deps,
+                        lambda out=out, units=units: [sys.executable, "-c", WORKER, out, events, str(units / slots)],
+                        gpus=gpus, units=units, priority=100 if jid.startswith("align") else 10)
+    for a in ("a1", "a2", "a3", "a4"):
+        add(f"align/{a}", [], slots)
+        for t in ("x", "y"):
+            add(f"ft/{a}/{t}", [f"align/{a}"], 1)
+    for t in ("x", "y", "z"):
+        add(f"ft/none/{t}", [], 1)
+    return jobs
+
+
+def check_capacity(events_path):
+    evs = [json.loads(l) for l in open(events_path)]
+    starts = defaultdict(int)
+    for e in evs:
+        if e["ev"] == "start":
+            starts[e["job"]] += 1
+    timeline = sorted(evs, key=lambda e: (e["t"], e["ev"] == "start"))   # ends before starts at equal times
+    use = defaultdict(float)
+    peak = defaultdict(float)
+    for e in timeline:
+        for g in e["gpus"].split(","):
+            use[g] += e["share"] if e["ev"] == "start" else -e["share"]
+            peak[g] = max(peak[g], use[g])
+    return starts, peak
+
+
+@pytest.mark.parametrize("n_gpus,slots", [(1, 1), (2, 2), (3, 2), (4, 1), (6, 2), (8, 2)])
+def test_queue_on_any_number_of_gpus(tmp_path, n_gpus, slots):
+    """Whatever the GPU count: every job runs once, no GPU over capacity, all GPUs used when there is work."""
+    events = str(tmp_path / "events.jsonl")
+    jobs = make_jobs(str(tmp_path / "run"), events, slots=slots)
+    st = schedule(jobs, list(range(n_gpus)), slots, str(tmp_path / "logs"), poll=0.05,
+                  lock_dir=str(tmp_path / "locks"), print_fn=lambda *_: None)
+    assert all(v == "done" for v in st.values())
+    starts, peak = check_capacity(events)
+    assert set(starts.values()) == {1} and len(starts) == len(jobs)
+    assert max(peak.values()) <= 1.0 + 1e-6
+    assert set(peak) == {str(g) for g in range(n_gpus)}            # 11 jobs > GPUs: every GPU gets work
+    assert not os.listdir(tmp_path / "locks") or os.listdir(tmp_path / "locks") == [".mutex"]
+
+
+def test_two_schedulers_share_gpus_and_queue(tmp_path):
+    """Two run_plan processes of the same plan on overlapping GPUs: capacity respected, every job runs once."""
+    events = str(tmp_path / "events.jsonl")
+    lock = str(tmp_path / "locks")
+    results = {}
+
+    def run(name, gpus):
+        jobs = make_jobs(str(tmp_path / "run"), events, slots=2)
+        results[name] = schedule(jobs, gpus, 2, str(tmp_path / f"logs_{name}"), poll=0.05, lock_dir=lock,
+                                 print_fn=lambda *_: None)
+    threads = [threading.Thread(target=run, args=("A", [0, 1])), threading.Thread(target=run, args=("B", [1, 2]))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    assert all(v == "done" for r in results.values() for v in r.values())
+    starts, peak = check_capacity(events)
+    assert set(starts.values()) == {1}, {k: v for k, v in starts.items() if v != 1}   # no job ran twice
+    assert max(peak.values()) <= 1.0 + 1e-6
+
+
+def test_exclude_drops_dependents(tmp_path):
+    jobs = make_jobs(str(tmp_path), str(tmp_path / "e"), 2)
+    jobs["collect"] = Job("collect", "collect", str(tmp_path / "c"), list(jobs), lambda: [], gpus=0, units=0)
+    kept = exclude_jobs(jobs, ["align/a1"])
+    assert "ft/a1/x" not in kept and "ft/a2/x" in kept and "collect" in kept
+    assert "align/a1" not in kept["collect"].deps
+
+
+def test_variants_and_slicing(tmp_path):
+    """Plan variants = extra trained arms (method + flags); run_plan --arms / --tasks slice the plan."""
+    import subprocess
+
+    import yaml
+
+    from otmoe.pipeline import build_jobs, load_plan
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    plan = load_plan(os.path.join(root, "configs", "plans", "small_granite3b.yaml"))
+    plan["variants"] = {"nested_otmoe_lot05": {"method": "nested_otmoe", "align": {"lambda_ot": 0.5}},
+                        "midalign_t01": {"method": "midalign", "align": ["--midalign_temperature", "0.1"]}}
+    jobs = build_jobs(plan, use_hub=False)
+    c = jobs["align/nested_otmoe_lot05/s42"].build()
+    assert c[c.index("--method") + 1] == "nested_otmoe" and c[c.index("--lambda_ot") + 1] == "0.5"
+    assert "ft/nested_otmoe_lot05/xnli/s42" in jobs and "zeroshot/midalign_t01/s42" in jobs
+    assert "diag/nested_otmoe_lot05/s42" not in jobs
+
+    plan["run_dir"] = str(tmp_path / "run")
+    plan["hub"]["namespace"] = None
+    path = tmp_path / "plan.yaml"
+    path.write_text(yaml.safe_dump(plan))
+    r = subprocess.run([sys.executable, "scripts/run_plan.py", "--plan", str(path), "--no_hub", "--dry_run",
+                        "--arms", "nested_otmoe_lot05,router_steering", "--tasks", "xnli"],
+                       cwd=root, capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=os.path.join(root, "src")))
+    assert r.returncode == 0, r.stderr
+    ids = [l.split()[1] for l in r.stdout.splitlines() if l.startswith("[todo]")]
+    assert "align/nested_otmoe_lot05/s42" in ids and "ft/none/xnli/s42" in ids and "ftint/router_steering/xnli/s42" in ids
+    assert not any(i.startswith("align/midalign") or "/pawsx/" in i or "incline" in i for i in ids)

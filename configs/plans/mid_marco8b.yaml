@@ -5,7 +5,7 @@ middle_band: null              # null = [L/3, 2L/3) for routing-level arms (Rout
 seeds: [42]                    # add 43, 44 for the final table (mean +- std)
 run_dir: runs/mid_marco8b
 
-gpus: null                     # null = every visible GPU, or e.g. [0, 1, 2, 3]
+gpus: null                     # null = every visible GPU (any count: 2, 3, 4, 6, 8, ...), or e.g. [0, 1, 2]
 slots_per_gpu: 1               # one job per 80 GB GPU
 align_gpus: 1                  # GPUs per alignment job (global batch stays align_global_batch)
 align_global_batch: 64
@@ -24,6 +24,13 @@ arms:
   # 'none' (no alignment) is always included as the reference arm
   trained: [cpt, midalign, afp, sara, hidden_ot, nested_otmoe, nested_otmoe_en]
   inference: [router_steering, incline]
+
+# extra trained arms = an alignment method + extra align.py flags (ablations); each gets every downstream job and
+# is reported as an ablation (never as a baseline). Run them in the same plan or in a copy of this file.
+variants: {}
+#  nested_otmoe_lot05:   {method: nested_otmoe, align: {lambda_ot: 0.5}}
+#  nested_otmoe_l8-23:   {method: nested_otmoe, align: {layers: 8-23}}
+#  midalign_t01:         {method: midalign, align: {midalign_temperature: 0.1}}
 
 tasks: [xnli, pawsx, udpos, panx, squad, tydiqa]
 zeroshot_benchmarks: [xcopa, xstorycloze, mmmlu, mmlu_en]

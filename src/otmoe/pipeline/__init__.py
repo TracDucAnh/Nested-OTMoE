@@ -16,11 +16,23 @@ Job graph of one plan (per seed s; `arm` ranges over none + the trained arms):
     collect                         scripts/collect_and_analyze.py        (after everything else) -> results repo
 
 A job is done when <out_dir>/DONE.json exists; finished jobs are skipped on restart (resume).
+
+Scheduling: every job whose dependencies are done is started as soon as its GPU share is free (alignment = a whole
+GPU, other jobs = 1/slots_per_gpu of one); the rest waits in a queue ordered by priority (alignment first). GPU
+shares and running jobs are recorded in lock files, so several run_plan.py processes on one machine (different
+plans, ablations, or the same plan on more GPUs) share the GPUs without over-subscribing them and never run the
+same job twice: a job running elsewhere is waited for, a finished one is picked up.
+
+Variants (plan key `variants`) are extra trained arms = an alignment method + extra flags, e.g. an ablation
+`nested_otmoe_lot05: {method: nested_otmoe, align: {lambda_ot: 0.5}}`; they get every downstream job.
 """
 
 import fnmatch
 import json
 import os
+import re
+import socket
+import tempfile
 import shlex
 import subprocess
 import sys
@@ -76,6 +88,36 @@ def eval_batch(plan: dict, kind: str) -> List[str]:
     return ["--batch_size", str(max(1, int(round(EVAL_BATCH[kind] * plan["batch_scale"]))))]
 
 
+def flags(x) -> List[str]:
+    """Extra CLI flags given as a list (['--lambda_ot', '0.5']) or a mapping ({lambda_ot: 0.5})."""
+    if not x:
+        return []
+    if isinstance(x, dict):
+        out = []
+        for k, v in x.items():
+            out.append(f"--{k}")
+            if isinstance(v, (list, tuple)):
+                out += [str(i) for i in v]
+            elif v is not True:
+                out.append(str(v))
+        return out
+    return [str(i) for i in x]
+
+
+def trained_arms(plan: dict) -> Dict[str, dict]:
+    """name -> {method, align: [flags], finetune: [flags]} for the plan's trained arms and its variants."""
+    from otmoe.align import ALIGN_METHODS
+
+    arms = {a: {"method": a, "align": [], "finetune": []} for a in plan["arms"].get("trained", [])}
+    for name, v in (plan.get("variants") or {}).items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in arms or name == "none":
+            raise ValueError(f"variant name {name!r}: letters, digits, _ . - only, and not an existing arm")
+        if v.get("method") not in ALIGN_METHODS:
+            raise ValueError(f"variant {name}: method must be one of {ALIGN_METHODS}")
+        arms[name] = {"method": v["method"], "align": flags(v.get("align")), "finetune": flags(v.get("finetune"))}
+    return arms
+
+
 def adapter_ref(align_dir: str) -> Optional[str]:
     """Starting checkpoint of the downstream stages: the Hub repo written by align.py, else the local adapter."""
     with open(os.path.join(align_dir, "DONE.json"), encoding="utf-8") as f:
@@ -85,7 +127,8 @@ def adapter_ref(align_dir: str) -> Optional[str]:
 
 def build_jobs(plan: dict, use_hub: bool = True) -> Dict[str, Job]:
     run, model, tag = plan["run_dir"], plan["model"], plan["tag"]
-    trained, inference = plan["arms"].get("trained", []), plan["arms"].get("inference", [])
+    arms_t = trained_arms(plan)
+    trained, inference = list(arms_t), plan["arms"].get("inference", [])
     tasks, zs = plan["tasks"], plan.get("zeroshot_benchmarks", ["xcopa", "xstorycloze", "mmmlu", "mmlu_en"])
     band = ["--middle_band", str(plan["middle_band"])] if plan["middle_band"] else []
     data = ["--align_set", plan["align_set"]]
@@ -109,14 +152,15 @@ def build_jobs(plan: dict, use_hub: bool = True) -> Dict[str, Job]:
 
             def cmd(arm=arm, out=out, n=n, s=s):
                 launch = [PY, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={n}"] if n > 1 else [PY]
-                c = launch + ["scripts/align.py", "--config", plan["align_config"], "--method", arm, "--model_name_or_path", model,
+                c = launch + ["scripts/align.py", "--config", plan["align_config"], "--method", arms_t[arm]["method"],
+                     "--model_name_or_path", model,
                      "--output_dir", out, "--seed", str(s),
                      "--align_batch_size", str(plan["align_global_batch"] // n)] + data + band
                 if use_hub:
                     c += ["--push_to_hub", "--hub_model_id", f"{plan['hub']['namespace']}/otmoe-{tag}-{arm}-s{s}"]
                     if plan["hub"].get("private", True):
                         c.append("--hub_private")
-                return c + ex.get("align", [])
+                return c + arms_t[arm]["align"] + ex.get("align", [])
             add(Job(f"align/{arm}/s{s}", "align", out, [], cmd, gpus=n, units=units_full, priority=100))
 
         for arm in ["none"] + trained:
@@ -140,7 +184,7 @@ def build_jobs(plan: dict, use_hub: bool = True) -> Dict[str, Job]:
                          plan["finetune_config"], "--out_dir", out, "--seed", str(s)]
                     if arm == "none" and inference:
                         c += ["--save_dir", f"{out}/model"]
-                    return c + fts + ex.get("finetune", [])
+                    return c + fts + (arms_t[arm]["finetune"] if arm in arms_t else []) + ex.get("finetune", [])
                 add(Job(f"ft/{arm}/{task}/s{s}", "ft", out, deps, ft,
                         priority=60 if (arm == "none" and task == "xnli") else 50))
 
@@ -210,6 +254,7 @@ class Running:
     proc: subprocess.Popen
     gpus: List[int]
     log: object
+    locks: List[str] = field(default_factory=list)
     start: float = field(default_factory=time.time)
 
 
@@ -226,14 +271,119 @@ def select_jobs(jobs: Dict[str, Job], patterns: Optional[List[str]]) -> Dict[str
     return {k: v for k, v in jobs.items() if k in keep}
 
 
+def exclude_jobs(jobs: Dict[str, Job], patterns: Optional[List[str]]) -> Dict[str, Job]:
+    """Drop jobs matching any glob pattern and everything that (transitively) depends on them. A collect job only
+    loses the dropped jobs from its dependencies (it collects whatever exists)."""
+    if not patterns:
+        return jobs
+    drop = {j for j in jobs if any(fnmatch.fnmatch(j, p) for p in patterns)}
+    changed = True
+    while changed:
+        changed = False
+        for j, job in jobs.items():
+            if j not in drop and job.kind != "collect" and any(d in drop for d in job.deps):
+                drop.add(j)
+                changed = True
+    out = {k: v for k, v in jobs.items() if k not in drop}
+    for job in out.values():
+        job.deps = [d for d in job.deps if d not in drop]
+    return out
+
+
+def default_lock_dir() -> str:
+    return os.environ.get("OTMOE_LOCK_DIR") or os.path.join(tempfile.gettempdir(), "otmoe_gpu_locks")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:          # a process of another user
+        return True
+    return True
+
+
+class GpuLedger:
+    """Machine-wide record of GPU shares in use: one small JSON file per (running job, GPU) in `lock_dir`, written
+    under an exclusive flock, removed when the job ends; files of dead processes are ignored and cleaned up.
+    A GPU has capacity 1.0; a job takes units/slots_per_gpu of it (alignment: 1.0)."""
+
+    def __init__(self, lock_dir: str):
+        self.dir = lock_dir
+        os.makedirs(lock_dir, exist_ok=True)
+        self._mutex = os.path.join(lock_dir, ".mutex")
+
+    def __enter__(self):
+        import fcntl
+
+        self._fh = open(self._mutex, "a")
+        fcntl.flock(self._fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        import fcntl
+
+        fcntl.flock(self._fh, fcntl.LOCK_UN)
+        self._fh.close()
+
+    def used(self) -> Dict[int, float]:
+        use: Dict[int, float] = {}
+        for name in os.listdir(self.dir):
+            if not name.endswith(".lock"):
+                continue
+            path = os.path.join(self.dir, name)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    rec = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not _alive(int(rec["pid"])):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            use[int(rec["gpu"])] = use.get(int(rec["gpu"]), 0.0) + float(rec["share"])
+        return use
+
+    def claim(self, gpu: int, share: float, pid: int, job_id: str) -> str:
+        path = os.path.join(self.dir, f"gpu{gpu}.{pid}.{abs(hash(job_id)) % 10 ** 8}.lock")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"gpu": gpu, "share": share, "pid": pid, "job": job_id, "host": socket.gethostname()}, f)
+        return path
+
+
+RUNNING_FILE = "RUNNING.json"
+HEARTBEAT_S = 60.0
+STALE_S = 600.0                      # a RUNNING.json from another host not refreshed for 10 min is stale
+
+
+def running_elsewhere(job: Job) -> bool:
+    """True if another scheduler (this machine: live pid; another machine on a shared disk: fresh heartbeat) runs it."""
+    path = os.path.join(job.out_dir, RUNNING_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            rec = json.load(f)
+        age = time.time() - os.path.getmtime(path)
+    except (OSError, ValueError):
+        return False
+    if rec.get("host") == socket.gethostname():
+        return _alive(int(rec.get("pid", -1)))
+    return age < STALE_S
+
+
 def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir: str, dry_run: bool = False,
-             max_retries: int = 0, poll: float = 10.0, print_fn=print) -> Dict[str, str]:
-    """Run every job whose deps are done, packing them onto GPUs (`slots_per_gpu` units each). Returns status."""
+             max_retries: int = 0, poll: float = 10.0, print_fn=print, lock_dir: Optional[str] = None) -> Dict[str, str]:
+    """Run every job whose deps are done, packing them onto GPUs; the rest waits. Returns the final status.
+
+    GPU capacity is shared with every other scheduler using the same `lock_dir` (default: a machine-wide temp dir)."""
     os.makedirs(log_dir, exist_ok=True)
-    status = {j: ("done" if job.is_done() else "pending") for j, job in jobs.items()}
+    # collect jobs re-run in every invocation (new seeds / arms / a slice may have finished since the last one)
+    status = {j: ("done" if job.is_done() and job.kind != "collect" else "pending") for j, job in jobs.items()}
     tries = {j: 0 for j in jobs}
-    free = {g: slots_per_gpu for g in gpus}
     running: Dict[str, Running] = {}
+    waiting_note = set()
 
     if dry_run:
         order, seen = [], set(j for j, s in status.items() if s == "done")
@@ -260,6 +410,9 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
             print_fn(f"[todo]  {j}  gpus={job.gpus} units={job.units}\n        {cmd}")
         return status
 
+    ledger = GpuLedger(lock_dir or default_lock_dir())
+    last_beat = 0.0
+
     def ready(j):
         if status[j] != "pending":
             return False
@@ -270,6 +423,14 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
     def blocked(j):
         return jobs[j].kind != "collect" and any(status.get(d) in ("failed", "skipped") for d in jobs[j].deps)
 
+    def release(r: Running):
+        with ledger:   # under the mutex: another scheduler never sees "not running" and "not done" in between
+            for path in r.locks + [os.path.join(r.job.out_dir, RUNNING_FILE)]:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
     while True:
         # reap
         for j, r in list(running.items()):
@@ -277,8 +438,7 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
             if rc is None:
                 continue
             r.log.close()
-            for g in r.gpus:
-                free[g] += r.job.units
+            release(r)
             del running[j]
             mins = (time.time() - r.start) / 60
             if rc == 0 and r.job.is_done():
@@ -290,6 +450,11 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
             else:
                 status[j] = "failed"
                 print_fn(f"[FAIL]  {j} exited {rc}; log {log_dir}/{j.replace('/', '__')}.log")
+        # jobs finished by another scheduler
+        for j in jobs:
+            if status[j] == "pending" and jobs[j].kind != "collect" and jobs[j].is_done():
+                status[j] = "done"
+                print_fn(f"[done]  {j} (finished by another run_plan)")
         # propagate failures
         changed = True
         while changed:
@@ -301,36 +466,60 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
         # launch
         for j in sorted([j for j in jobs if ready(j)], key=lambda j: -jobs[j].priority):
             job = jobs[j]
-            if job.gpus == 0:
-                chosen = []
-            else:
-                # pack small jobs onto partially used GPUs first, keep whole GPUs free for alignment jobs
-                cands = sorted([g for g in gpus if free[g] >= job.units], key=lambda g: free[g])
-                if len(cands) < job.gpus:
+            share = job.units / slots_per_gpu if job.gpus else 0.0
+            with ledger:   # check + claim atomically w.r.t. every other scheduler using this lock dir
+                if job.kind != "collect" and job.is_done():
+                    status[j] = "done"
+                    print_fn(f"[done]  {j} (finished by another run_plan)")
                     continue
-                chosen = cands[:job.gpus]
-            try:
-                cmd = job.build()
-            except Exception as e:  # noqa: BLE001 - e.g. missing DONE.json of a dependency
-                status[j] = "failed"
-                print_fn(f"[FAIL]  {j}: cannot build command: {e}")
-                continue
-            os.makedirs(job.out_dir, exist_ok=True)
-            env = dict(os.environ)
-            # variable-length batches fragment the CUDA cache; expandable segments avoid spurious OOMs
-            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-            if chosen:
-                env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, chosen))
-            log = open(os.path.join(log_dir, j.replace("/", "__") + ".log"), "a", encoding="utf-8")
-            log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} GPUs {chosen}\n{shlex.join(cmd)}\n\n")
-            log.flush()
-            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
-            for g in chosen:
-                free[g] -= job.units
+                if running_elsewhere(job):
+                    if j not in waiting_note:
+                        waiting_note.add(j)
+                        print_fn(f"[wait]  {j} is running in another run_plan; waiting for its DONE.json")
+                    continue
+                chosen = []
+                if job.gpus:
+                    use = ledger.used()
+                    free = {g: 1.0 - use.get(g, 0.0) for g in gpus}
+                    # while whole-GPU jobs (alignment) still wait: pack small jobs onto partially used GPUs and
+                    # keep whole GPUs free; otherwise spread them over the emptiest GPUs (no GPU left idle)
+                    whole_waiting = any(status[k] == "pending" and jobs[k].gpus and jobs[k].units >= slots_per_gpu
+                                        and k != j for k in jobs) and share < 1.0
+                    cands = sorted([g for g in gpus if free[g] + 1e-6 >= share],
+                                   key=lambda g: free[g] if whole_waiting else -free[g])
+                    if len(cands) < job.gpus:
+                        continue
+                    chosen = cands[:job.gpus]
+                try:
+                    cmd = job.build()
+                except Exception as e:  # noqa: BLE001 - e.g. missing DONE.json of a dependency
+                    status[j] = "failed"
+                    print_fn(f"[FAIL]  {j}: cannot build command: {e}")
+                    continue
+                os.makedirs(job.out_dir, exist_ok=True)
+                env = dict(os.environ)
+                # variable-length batches fragment the CUDA cache; expandable segments avoid spurious OOMs
+                env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+                if chosen:
+                    env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, chosen))
+                log = open(os.path.join(log_dir, j.replace("/", "__") + ".log"), "a", encoding="utf-8")
+                log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} GPUs {chosen}\n{shlex.join(cmd)}\n\n")
+                log.flush()
+                proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
+                locks = [ledger.claim(g, share, proc.pid, j) for g in chosen]
+                with open(os.path.join(job.out_dir, RUNNING_FILE), "w", encoding="utf-8") as f:
+                    json.dump({"pid": proc.pid, "host": socket.gethostname(), "gpus": chosen}, f)
             tries[j] += 1
             status[j] = "running"
-            running[j] = Running(job, proc, chosen, log)
+            running[j] = Running(job, proc, chosen, log, locks)
             print_fn(f"[start] {j} on GPU {chosen}")
+        if time.time() - last_beat > HEARTBEAT_S:   # keep RUNNING.json fresh for schedulers on other hosts
+            last_beat = time.time()
+            for r in running.values():
+                try:
+                    os.utime(os.path.join(r.job.out_dir, RUNNING_FILE))
+                except OSError:
+                    pass
         if not running and not any(ready(j) for j in jobs):
             break
         time.sleep(poll)

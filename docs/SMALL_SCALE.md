@@ -10,7 +10,7 @@ Chạy xong thì gửi lại thư mục kết quả theo mục 9. Plan 8B và 14
 
 | Hạng mục | Yêu cầu |
 |---|---|
-| GPU | 4–8 GPU NVIDIA **80 GB** (A100/H100). Mọi job được cấu hình để vừa **một** GPU 80 GB (mục 4.1). Ít GPU hơn vẫn chạy được, chỉ lâu hơn |
+| GPU | Bao nhiêu GPU NVIDIA **80 GB** (A100/H100) cũng được: 1, 2, 3, 4, 6, 8… Mọi job được cấu hình để vừa **một** GPU 80 GB (mục 4.1). Bộ chia việc tự xếp hàng theo số GPU có (mục 5.1); nhiều GPU hơn thì xong sớm hơn |
 | Python | ≥ 3.10, PyTorch có CUDA; `transformers==4.56.0`, `peft>=0.20.0` (cần cho expert dạng fused của Granite) |
 | Ổ đĩa | ~10 GB mô hình + ~10 GB dữ liệu + ~30 GB kết quả/checkpoint |
 | Hugging Face | Token có quyền **write** (`.env`: `HF_TOKEN=...`). Adapter sau align được push lên repo model **private**; kết quả + hình lên một dataset repo riêng `<namespace>/otmoe-results` (private) |
@@ -60,7 +60,8 @@ Mở [configs/plans/small_granite3b.yaml](../configs/plans/small_granite3b.yaml)
 |---|---|
 | `hub.namespace` | **bắt buộc**: user hoặc org Hugging Face. Adapter được push lên `<namespace>/otmoe-granite3b-<arm>-s42` (private) |
 | `hub.results_repo` | `null` = `<namespace>/otmoe-results`: dataset repo **chỉ chứa kết quả và hình**, tạo tự động (private) |
-| `gpus` | `null` = mọi GPU nhìn thấy, hoặc danh sách, ví dụ `[0,1,2,3]` |
+| `gpus` | `null` = mọi GPU nhìn thấy (bất kể bao nhiêu), hoặc danh sách, ví dụ `[0,1,2]`. Ghi đè bằng `--gpus 0,1,4` |
+| `variants` | Arm ablation thêm vào: một method align + cờ riêng (mục 5.2). Mặc định rỗng |
 | `slots_per_gpu` | Số job fine-tune/đánh giá chạy song song trên một GPU (mặc định 2 với mô hình 3B trên 80 GB). Job align luôn chiếm trọn một GPU |
 | `align_gpus` | Số GPU cho mỗi job align (mặc định 1; batch toàn cục luôn là 64 dù dùng bao nhiêu GPU) |
 | `batch_scale` | Núm bộ nhớ: nhân micro-batch và batch đánh giá (mục 4.1). Mặc định 1.0 cho 3B, 0.5 cho 8B/14B |
@@ -139,10 +140,74 @@ thật): mỗi job align vài giờ đến nửa ngày trên một GPU 80 GB (Ne
 2–4 ngày trên 8 GPU. Thời gian thật của từng job được in trong `runs/small_granite3b.out` (`[ok] ... (xx min)`).
 Hãy báo lại thời gian của job align đầu tiên để nhóm ước lượng chính xác.
 
+### 5.1 Bộ chia việc tự động (số GPU bất kỳ)
+
+`run_plan.py` tự xếp hàng và tự chạy song song, không cần sửa gì khi số GPU thay đổi:
+
+- Một job được chạy **ngay khi** các job nó phụ thuộc đã xong **và** có chỗ trống trên GPU. Job khác nằm trong
+  hàng đợi.
+- Mỗi job align chiếm **nguyên một GPU**. Job fine-tune và đánh giá chiếm `1/slots_per_gpu` GPU, ví dụ hai job
+  3B chia nhau một GPU.
+- Thứ tự ưu tiên: align trước (đường găng), sau đó fine-tune, rồi đến đánh giá.
+- Trong lúc vẫn còn job align chờ, job nhỏ được xếp dồn vào GPU đang dùng dở, để chừa nguyên GPU cho align. Khi
+  hết job align chờ, job nhỏ được rải sang GPU trống nhất, nên không GPU nào ngồi không.
+
+Ví dụ với plan 3B (7 arm align, `slots_per_gpu: 2`):
+
+| Số GPU | Diễn biến |
+|---|---|
+| 2 | 2 job align chạy song song, 5 job chờ. Mỗi khi một GPU rảnh, job align kế tiếp chạy, rồi đến fine-tune/đánh giá |
+| 3 | 3 job align song song, 4 job chờ |
+| 8 | 7 job align song song. GPU thứ 8 chạy ngay các job của arm `none` (fine-tune, đánh giá, chọn cấu hình cho Router Steering/INCLINE) |
+
+Chạy linh hoạt:
+
+```bash
+# chỉ dùng một số GPU (các GPU còn lại để việc khác)
+python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --gpus 0,1,2
+
+# thêm GPU khi đang chạy: mở thêm một lệnh CÙNG plan trên GPU mới; hai lệnh chia nhau hàng đợi,
+# không chạy trùng job (job đang chạy ở lệnh này được lệnh kia chờ, job xong được bỏ qua)
+python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --gpus 3,4
+
+# chạy song song hai thí nghiệm trên cùng máy (ví dụ plan chính + plan ablation): lệnh sau chỉ dùng phần GPU
+# còn trống, không vượt tải GPU của lệnh trước
+python scripts/run_plan.py --plan configs/plans/small_granite3b_ablation.yaml
+
+# một lát cắt của plan: vài arm, vài task, bỏ một nhóm job (kèm các job phụ thuộc)
+python scripts/run_plan.py --plan ... --arms midalign,nested_otmoe --tasks xnli,squad
+python scripts/run_plan.py --plan ... --exclude 'zeroshot/*' 'zsselect/*'
+python scripts/run_plan.py --plan ... --only 'align/*'                 # chỉ align (kèm phụ thuộc)
+```
+
+Các lệnh `run_plan.py` trên cùng một máy phối hợp với nhau qua file lock trong `$OTMOE_LOCK_DIR` (mặc định
+`/tmp/otmoe_gpu_locks`). Lock của tiến trình đã chết tự bị bỏ qua. Mỗi job đang chạy có `RUNNING.json` trong thư
+mục output của nó. Nếu nhiều máy dùng chung ổ đĩa thì mỗi máy chạy plan trên GPU của mình: job đang chạy ở máy khác
+được nhận biết qua heartbeat của `RUNNING.json`, làm mới mỗi phút, quá 10 phút không làm mới thì coi là đã chết.
+Riêng job `collect` luôn chạy lại ở mỗi lệnh, để bảng kết quả gồm mọi thứ đã xong (seed mới, arm mới, lát cắt khác).
+
+### 5.2 Ablation: thêm biến thể vào plan
+
+Thêm vào khoá `variants` của plan (hoặc của một bản sao plan, cùng `run_dir`):
+
+```yaml
+variants:
+  nested_otmoe_lot05:  {method: nested_otmoe, align: {lambda_ot: 0.5}}     # cờ của scripts/align.py
+  nested_otmoe_l8-23:  {method: nested_otmoe, align: {layers: 8-23}}
+  midalign_t01:        {method: midalign, align: {midalign_temperature: 0.1}}
+```
+
+- Mỗi biến thể có đủ các bước sau align như một arm thường (representation, zero-shot, 6 task XTREME). Adapter
+  được push lên `<namespace>/otmoe-<tag>-<tên biến thể>-s42`.
+- Bảng kết quả xếp biến thể vào nhóm ablation, không tính là baseline khi so sánh với Nested-OTMoE.
+- Tên biến thể chỉ gồm chữ, số và `_ . -`.
+- Chỉ chạy biến thể: `--arms nested_otmoe_lot05`. Arm `none` luôn có sẵn và đã xong thì được bỏ qua.
+
 ## 6. Theo dõi, resume, chạy lại
 
 - Log từng job: `runs/small_granite3b/logs/<job>.log`. Trạng thái `[start] / [ok] / [retry] / [FAIL] / [skip]` nằm
   trong `runs/small_granite3b.out`.
+- `[wait]` nghĩa là job đang chạy ở một lệnh `run_plan` khác (mục 5.1). Lệnh này sẽ chờ, không chạy trùng.
 - Một job xong khi thư mục của nó có `DONE.json`. **Chạy lại đúng lệnh cũ là resume**: job đã xong được bỏ qua.
   Job align bị ngắt giữa chừng thì tiếp tục từ checkpoint gần nhất (lưu mỗi 600 bước;
   `resume_from_checkpoint: auto` trong `configs/protocol/align.yaml`).
@@ -223,7 +288,7 @@ Adapter đã align nằm sẵn trên Hub ở các repo private `<namespace>/otmo
 | `scripts/eval_represent.py` | Stage 2: Tatoeba/BUCC retrieval, routing divergence |
 | `scripts/finetune_eval.py` | Stage 3: fine-tune tiếng Anh + đánh giá zero-shot XTREME; `--intervention` cho Router Steering/INCLINE |
 | `scripts/eval_zeroshot.py` | Stage 4: XCOPA, XStoryCloze, MMMLU, MMLU-en |
-| `scripts/run_plan.py` | Đồ thị job + chia GPU + resume |
+| `scripts/run_plan.py` | Đồ thị job + hàng đợi + chia GPU (số GPU bất kỳ, nhiều lệnh dùng chung GPU) + resume |
 | `scripts/diagnose_nested.py` | Diagnostics + mẫu trực quan của Nested-OTMoE sau align |
 | `scripts/collect_and_analyze.py` | Gom kết quả, bảng, kiểm định, hình; `--push_repo` đẩy lên repo kết quả |
 | `src/otmoe/viz/` | Style hình chung (Times New Roman, cỡ chữ lớn, màu cố định theo arm) và các hàm vẽ |

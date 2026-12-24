@@ -264,7 +264,10 @@ def analyze(rows, units, out_dir, n_boot, extras=None, run_dir=None):
 
     datasets = [(d, "xtreme" if XTREME[d][0] != "retrieval" else "represent") for d in XTREME] + [(b, "zeroshot") for b in ZS]
     sig = defaultdict(dict)
-    baselines = [a for a in arms if a not in REFERENCES + ABLATIONS + (MAIN,)]
+    variants = set()   # plan variants (arm name != alignment method, see run_plan.py arms.json) are ablations
+    if run_dir and os.path.exists(os.path.join(run_dir, "arms.json")):
+        variants = {k for k, m in load_json(os.path.join(run_dir, "arms.json")).items() if k != m}
+    baselines = [a for a in arms if a not in REFERENCES + ABLATIONS + (MAIN,) and a not in variants]
     for ds, _ in datasets:
         for arm in arms:
             if arm == "none":

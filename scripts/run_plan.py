@@ -5,18 +5,27 @@
     python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml                # run / resume
     python scripts/run_plan.py --plan ... --only 'align/*'                              # a subset (+ its deps)
     python scripts/run_plan.py --plan ... --gpus 0,1,2,3 --slots_per_gpu 2
+    python scripts/run_plan.py --plan ... --arms midalign,nested_otmoe --tasks xnli,squad   # a slice of the plan
+    python scripts/run_plan.py --plan ... --exclude 'zeroshot/*' 'zsselect/*'               # drop jobs (+ dependents)
+
+Jobs are queued and started as soon as their dependencies are done and a GPU share is free (alignment: a whole
+GPU; other jobs: 1/slots_per_gpu). Several run_plan.py processes on one machine share the GPUs through lock files
+(OTMOE_LOCK_DIR, default <tmp>/otmoe_gpu_locks): e.g. an ablation plan started next to the main plan only uses
+what is free, and a second process of the SAME plan on other GPUs splits the queue with the first (a job running
+in one is never started by the other).
 
 Restarting the same command resumes: jobs with <out_dir>/DONE.json are skipped. Logs: <run_dir>/logs/.
 """
 
 import argparse
+import json
 import os
 import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from otmoe.pipeline import build_jobs, load_plan, schedule, select_jobs  # noqa: E402
+from otmoe.pipeline import build_jobs, exclude_jobs, load_plan, schedule, select_jobs, trained_arms  # noqa: E402
 
 
 def main(argv=None):
@@ -26,6 +35,13 @@ def main(argv=None):
     p.add_argument("--slots_per_gpu", type=int, default=None, help="concurrent evaluation/fine-tuning jobs per GPU")
     p.add_argument("--seeds", default=None, help="comma list overriding the plan seeds")
     p.add_argument("--only", nargs="*", default=None, help="glob patterns over job ids, e.g. 'ft/*/xnli/*'")
+    p.add_argument("--exclude", nargs="*", default=None, help="glob patterns of jobs to drop (with their dependents)")
+    p.add_argument("--arms", default=None, help="comma list: keep only these arms (trained, variants, inference); "
+                                                 "'none' is always kept")
+    p.add_argument("--tasks", default=None, help="comma list overriding the plan's XTREME tasks")
+    p.add_argument("--benchmarks", default=None, help="comma list overriding the plan's zero-shot benchmarks")
+    p.add_argument("--lock_dir", default=None, help="GPU lock directory shared by run_plan processes "
+                                                     "(default $OTMOE_LOCK_DIR or <tmp>/otmoe_gpu_locks)")
     p.add_argument("--no_hub", action="store_true", help="debug: keep aligned adapters local (no Hub push)")
     p.add_argument("--max_retries", type=int, default=1)
     p.add_argument("--dry_run", action="store_true")
@@ -36,6 +52,18 @@ def main(argv=None):
         plan["seeds"] = [int(s) for s in a.seeds.split(",")]
     if a.slots_per_gpu:
         plan["slots_per_gpu"] = a.slots_per_gpu
+    if a.tasks:
+        plan["tasks"] = a.tasks.split(",")
+    if a.benchmarks:
+        plan["zeroshot_benchmarks"] = a.benchmarks.split(",")
+    if a.arms:
+        keep = set(a.arms.split(","))
+        known = set(plan["arms"].get("trained", [])) | set(plan.get("variants") or {}) | \
+            set(plan["arms"].get("inference", [])) | {"none"}
+        if keep - known:
+            sys.exit(f"unknown arms {sorted(keep - known)}; plan has {sorted(known)}")
+        plan["arms"] = {k: [x for x in v if x in keep] for k, v in plan["arms"].items()}
+        plan["variants"] = {k: v for k, v in (plan.get("variants") or {}).items() if k in keep}
     use_hub = not a.no_hub
     if use_hub and str(plan["hub"].get("namespace", "CHANGE_ME")) in ("CHANGE_ME", "None", ""):
         sys.exit("set hub.namespace in the plan (your HF user/org), or pass --no_hub")
@@ -57,11 +85,19 @@ def main(argv=None):
     if plan["align_global_batch"] % plan["align_gpus"]:
         sys.exit("align_global_batch must be divisible by align_gpus")
 
-    jobs = select_jobs(build_jobs(plan, use_hub), a.only)
+    jobs = exclude_jobs(select_jobs(build_jobs(plan, use_hub), a.only), a.exclude)
+    if not a.dry_run:   # arm -> alignment method, read by collect_and_analyze.py (variants = ablations)
+        os.makedirs(plan["run_dir"], exist_ok=True)
+        path = os.path.join(plan["run_dir"], "arms.json")
+        arms = json.load(open(path)) if os.path.exists(path) else {}
+        arms.update({k: v["method"] for k, v in trained_arms(plan).items()})
+        with open(path, "w") as f:
+            json.dump(arms, f, indent=1)
     log_dir = os.path.join(plan["run_dir"], "logs")
     print(f"plan {a.plan}: {len(jobs)} jobs, GPUs {gpus}, {plan['slots_per_gpu']} slot(s)/GPU, seeds {plan['seeds']}")
     t0 = time.time()
-    status = schedule(jobs, gpus, plan["slots_per_gpu"], log_dir, dry_run=a.dry_run, max_retries=a.max_retries)
+    status = schedule(jobs, gpus, plan["slots_per_gpu"], log_dir, dry_run=a.dry_run, max_retries=a.max_retries,
+                      lock_dir=a.lock_dir)
     if a.dry_run:
         return
     bad = sorted(j for j, s in status.items() if s in ("failed", "skipped"))
