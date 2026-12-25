@@ -67,6 +67,25 @@ def diag_anchors_remote(n_probe: int = 200) -> str:
                        for name in ("summary.json", "mixture_competence.json", "mixture_entropy.json")})
 
 
+@app.function(cpu=4, memory=16 * 1024, volumes={"/vol": VOL}, timeout=20 * 60)
+def diag_tokens_remote() -> str:
+    out = "/vol/diag/tokens.json"
+    try:
+        subprocess.run(["python", "modal_runs/diag_tokens.py", "--out", out], cwd="/root/project", check=True)
+    finally:
+        VOL.commit()
+    return Path(out).read_text()
+
+
+@app.local_entrypoint()
+def tokens():
+    """Probe-sentence lengths per language on every backbone tokenizer (CPU only, no model download)."""
+    dst = PROJECT / "results" / "modal_diag" / "tokens.json"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(diag_tokens_remote.remote())
+    print(f"saved {dst}")
+
+
 @app.local_entrypoint()
 def anchors(n_probe: int = 200):
     """Nested-OTMoE Stage 0/1 on Granite-3.1-3B: anchor mixture under the v2 (competence) and v1 (entropy) rules."""

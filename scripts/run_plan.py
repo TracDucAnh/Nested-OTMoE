@@ -55,8 +55,9 @@ def main(argv=None):
     p.add_argument("--max_retries", type=int, default=1)
     p.add_argument("--dry_run", action="store_true")
     p.add_argument("--archive_stale", action="store_true",
-                   help="rename finished jobs trained with another alignment budget (and the jobs built on them) to "
-                        "<dir>.stale-<time> so that they run again (nothing is deleted)")
+                   help="rename finished jobs that no longer match the alignment budget or measurement protocol (and "
+                        "the jobs built on them) to <dir>.stale-<time> so that they run again; the old dir is "
+                        "deleted once its job has finished again")
     p.add_argument("--allow_stale", action="store_true",
                    help="keep finished jobs with another alignment budget (NOT comparable; for inspection only)")
     a = p.parse_args(argv)
