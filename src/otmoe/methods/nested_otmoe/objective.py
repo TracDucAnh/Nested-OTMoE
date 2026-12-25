@@ -34,7 +34,7 @@ import torch.nn.functional as F
 from otmoe.data.parallel import canonical_lang, load_nway_records, load_probe_texts, probe_texts_from_records, source_paths
 from otmoe.data.sampler import BalancedStreamPlan
 from otmoe.methods.nested_otmoe.macro import MacroConfig, Mixture, macro_stage
-from otmoe.methods.nested_otmoe.ot import diagonal_log_prior, entropic_ot, uniform_marginals
+from otmoe.methods.nested_otmoe.ot import diagonal_log_prior, entropic_ot, routing_cost, uniform_marginals  # noqa: F401
 from otmoe.methods.nested_otmoe.probing import ProbeResult, expert_cost, probe_languages
 from otmoe.modeling.moe import RouterTap, compute_load_balancing_loss
 from otmoe.training.objective import AlignObjective, TrainContext, accumulate_with_oom_retry
@@ -112,16 +112,6 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
                    help="ablation: replace the discovered mixture by these anchors (e.g. eng_Latn), equal weights")
     g.add_argument("--trusted_target_weight", type=float, default=1.0,
                    help="OT weight of targets with flag(t)=0 (already competent); 1.0 disables the guard rail")
-
-
-def routing_cost(q_t: torch.Tensor, cost: torch.Tensor, q_a: torch.Tensor, centered: bool = True) -> torch.Tensor:
-    """q_t [N, T, E], cost C^l [E, E], q_a [N, T', E] -> kappa [N, T, T'] (module docstring)."""
-    kappa = q_t @ cost @ q_a.transpose(1, 2)
-    if not centered:
-        return kappa
-    self_t = 0.5 * ((q_t @ cost) * q_t).sum(-1)    # [N, T]
-    self_a = 0.5 * ((q_a @ cost) * q_a).sum(-1)    # [N, T']
-    return (kappa - self_t.unsqueeze(2) - self_a.unsqueeze(1)).clamp_min(0.0)
 
 
 def macro_config(args) -> MacroConfig:

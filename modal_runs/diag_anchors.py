@@ -88,13 +88,14 @@ def main():
     os.makedirs(a.out_dir, exist_ok=True)
     res = {"model": a.model, "ot_layers": band, "n_records": len(records), "n_probe": a.n_probe}
     for rule, extra in (("competence", []), ("entropy", ["--anchor_rule", "entropy", "--ppl_unit", "token",
-                                                         "--alpha", "1.0"])):
+                                                         "--alpha", "1.0", "--tau_min", "0.0"])):
         parser = argparse.ArgumentParser()
         add_discovery_args(parser)
         parser.add_argument("--seed", type=int, default=42)
         args = parse_args_with_config(parser, ["--config", "configs/protocol/align.yaml", *extra],
                                       ignore_unknown_keys=True)
-        print(f"\n=== rule {rule} (anchor_rule={args.anchor_rule}, ppl_unit={args.ppl_unit}, alpha={args.alpha})",
+        print(f"\n=== rule {rule} (anchor_rule={args.anchor_rule}, ppl_unit={args.ppl_unit}, alpha={args.alpha}, "
+              f"tau_min={args.tau_min})",
               flush=True)
         _, _, mix = discover_mixture(model, get_decoder(model), get_lm_head(model), tok, gates, band, LANGS, args,
                                      info, a.n_probe, records=records)
