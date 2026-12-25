@@ -152,7 +152,7 @@ kiểm soát "chỉ cần thấy thêm văn bản đa ngữ".
 | `hidden_ot` | Dinh et al. (2026) | train | OT entropic (Sinkhorn, ε = 0.05, 50 vòng, plan không gradient) giữa token đích và token English ở hidden state layer giữa, chi phí 1 − cos; + MSE giữ biểu diễn English so với mô hình đông lạnh; + λ_LB·LB | **Đảo thứ tự stage**: bài gốc fine-tune trước rồi align sau; ở đây align trước rồi fine-tune, để khớp protocol chung |
 | `router_steering` | Bandarkar et al. (ICLR 2026), *Multilingual Routing in Mixture-of-Experts* | inference | Tìm expert đặc thù task (tần suất kích hoạt trên prompt task tiếng Anh trừ câu English tổng quát của tập chung); soft steering trên middle band | Không huấn luyện. Lưới {τ ∈ 0.1, 0.2} × {λ ∈ 0.5, 1.0} |
 | `incline` | Wang et al. (ACL 2025), *INCLINE* | inference | W_l theo bình phương tối thiểu trên hidden state token cuối của 500 cặp song song/ngôn ngữ (lấy từ tập chung); h ← h + α·W_l h ở token cuối, mọi layer | Không huấn luyện. Lưới α ∈ {0.1, 0.25, 0.5, 1.0}. Chỉ áp dụng cho task cấp câu (XNLI, PAWS-X) và zero-shot; với POS/NER/QA thì N/A |
-| **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB. **Chọn anchor v2** (`anchor_rule: competence`): competence = log-PPL của cùng nội dung FLORES tính theo nats trên mỗi token tiếng Anh (`ppl_unit: parallel`), không dùng entropy routing (α = 0); 25% ngôn ngữ kém nhất không được dạy; thầy phải giỏi hơn trò; tối đa 4 anchor | Dùng tập chung, middle band mặc định. Lý do đổi: §11 mục 14 |
+| **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB. **Chọn anchor v2** (`anchor_rule: competence`): competence = log-PPL của cùng nội dung FLORES tính theo nats trên mỗi token tiếng Anh (`ppl_unit: parallel`), không dùng entropy routing (α = 0); 25% ngôn ngữ kém nhất không được dạy; thầy phải giỏi hơn trò; tối đa 4 anchor; τ(t) có sàn 0,1. Chi phí token: ½‖μ(q) − μ(q̄)‖² (`micro_cost: centered`), bằng 0 khi routing đích khớp routing anchor | Dùng tập chung, middle band mặc định. Lý do đổi: §11 mục 14 |
 | `nested_otmoe_en` | ablation | train | Như trên nhưng anchor cố định = English | Tách riêng đóng góp của "nhiều anchor" |
 
 **Đã xem xét nhưng loại** (ghi trong phần Related Work):
@@ -317,7 +317,7 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 - [x] Tập con train/đánh giá lấy mẫu theo seed, giống hệt nhau giữa các arm
 - [x] Siêu tham số baseline = mặc định của bài gốc; arm inference-time chọn trên dev với lưới có cùng kích thước
 - [x] Không benchmark nào trùng nguồn với dữ liệu align (FLORES)
-- [x] **Mọi arm chỉ đọc câu trong tập align chung**: Nested-OTMoE dò anchor (Stage 0) trên chính các bản ghi
+- [x] **Mọi arm chỉ đọc câu trong tập align chung**: Nested-OTMoE dò anchor (Step 0) trên chính các bản ghi
       FLORES của tập chung, không đọc `data/processed_alignment`; INCLINE và Router Steering lấy cặp song song và
       câu English tổng quát từ tập chung
 - [x] Không phương pháp nào thấy câu test lúc chọn cấu hình: Router Steering lấy prompt task từ XStoryCloze
@@ -331,7 +331,7 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
       backbone (tắt adapter)
 - [x] Ngân sách so sánh là **cùng item và cùng số bước**, không phải cùng FLOPs: số forward mỗi bước khác nhau
       giữa các method (contrastive 1 forward ghép, SARA/Hidden-OT thêm forward tham chiếu, Nested-OTMoE thêm
-      forward anchor và lần dò Stage 0). `report.md` in số bước, thời gian thật và sai khác do OOM của từng arm
+      forward anchor và lần dò Step 0). `report.md` in số bước, thời gian thật và sai khác do OOM của từng arm
 - [x] Mọi sai khác so với bài gốc được liệt kê (mục 11)
 
 ## 11. Các sai khác so với bài gốc (ghi vào bài)
@@ -407,15 +407,26 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
    - Được làm anchor: log PPL ≤ q75, tức 25% kém nhất không dạy.
    - A(t) chỉ gồm ngôn ngữ **giỏi hơn t**. Ngôn ngữ giỏi nhất (tiếng Anh) không có thầy, nên item tiếng Anh chỉ
      học LM, giống bản `nested_otmoe_en`.
-   - Trọng số, τ(t) và S(t) giữ nguyên công thức.
+   - Trọng số và S(t) giữ nguyên công thức. τ(t) có thêm sàn: τ(t) = max(τ0·IQR, τ_min), τ_min = 0,1 (D được
+     chuẩn hoá về trung bình 1, nên sàn bằng 10% khoảng cách trung bình). Ngôn ngữ giỏi thứ hai (fr) chỉ có một
+     ứng viên thầy, nên IQR = 0. Trên Granite có 5 ngôn ngữ có τ < 0,1 (zho 0,04, jpn 0,07…), làm trọng số dồn
+     gần hết vào một thầy. Sàn 0,1 làm mềm 5 ngôn ngữ này mà vẫn giữ jpn ← zho; sàn 0,2 làm mất tín hiệu đó.
 
    Kiểm chứng trên Granite-3.1-3B gốc, chạy trên Modal (`modal_runs/diag_anchors.py`, 200 câu FLORES-200 dev):
    - v1 tái hiện đúng 10 ngôn ngữ bị loại của server.
    - v2 xếp hạng eng 2,59 < fr < pt < de < it < nl < es < zh < ja < id, …, kém nhất ka 9,64. Ví dụ anchor:
      afr ← nld, deu, por, fra; jpn ← zho 0,59; fra ← eng; các ngôn ngữ yếu (hi, sw, yo, my, ka) ← eng, fra, por, deu.
 
-   Quy tắc v1 vẫn chạy được (`anchor_rule: entropy, ppl_unit: token, alpha: 1`) để làm ablation. Bản
-   `nested_otmoe_en` không dùng mixture nên không đổi. `run_plan.py` coi run `nested_otmoe` theo v1 là phiên
+   **Chi phí token của micro OT (cùng đợt).** v1 dùng κ = qᵀC q̄ (q: routing của token đích, q̄: của token anchor).
+   κ tuyến tính theo q nên cực tiểu là routing one-hot chứ không phải q = q̄. Ví dụ: 2 expert cách nhau 1 và
+   q̄ = (0,6; 0,4); chép đúng thầy cho κ = 0,48, dồn hết vào expert 1 cho κ = 0,40. Loss vì thế đẩy routing về
+   one-hot thay vì khớp thầy. v2 (`micro_cost: centered`) trừ ½qᵀCq + ½q̄ᵀCq̄. Vì C = 1 − cos giữa các hàng router
+   r_e, chi phí bằng ½‖μ(q) − μ(q̄)‖² với μ(q) = Σ_e q_e r_e/‖r_e‖. Chi phí này bằng 0 khi hai routing khớp nhau.
+   Hai số hạng trừ đi chỉ phụ thuộc token đích hoặc token anchor, nên plan OT giữ nguyên; chỉ giá trị loss và
+   gradient theo q thay đổi. `nested_otmoe_en` dùng cùng micro OT, nên cũng phải train lại.
+
+   Quy tắc v1 vẫn chạy được (`anchor_rule: entropy, ppl_unit: token, alpha: 1, tau_min: 0, micro_cost: raw`) để
+   làm ablation. `run_plan.py` coi run `nested_otmoe` theo v1 là phiên
    bản phương pháp khác (`METHOD_KEYS` trong `otmoe/config.py`): run đó và mọi job xây trên adapter của nó
    (represent, diag, fine-tune, zero-shot) bị đánh dấu `[stale]` và chạy lại; trainer từ chối resume nó. Một
    run align mới (không resume) xoá file cũ trong repo adapter trên HF trước khi push, nên kết quả mới ghi đè

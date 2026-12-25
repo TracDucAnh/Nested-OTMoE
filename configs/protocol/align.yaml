@@ -62,6 +62,7 @@ alpha: 0.0
 beta: 1.0
 eta_quantile: 0.75
 tau0: 1.0
+tau_min: 0.1                     # floor of tau(t); D is normalized to mean 1 (IQR = 0 with one candidate)
 delta: 0.1
 max_anchors: 4
 macro_eps: 0.05
@@ -69,6 +70,7 @@ macro_iters: 200
 debias: false
 micro_eps: 0.1
 micro_iters: 20
+micro_cost: centered             # kappa = 1/2 ||mu(q) - mu(q')||^2: 0 iff target and anchor routing match (v1 raw q^T C q' rewards one-hot routing)
 prior: none
 prior_rho: 0.0
 detach_anchor: true

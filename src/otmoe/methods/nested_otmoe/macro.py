@@ -1,11 +1,11 @@
-"""Stage 1 -- macro level: language dissimilarity, competence, anchor mixture and role assignment.
+"""Step 1 -- macro level: language dissimilarity, competence, anchor mixture and role assignment.
 
     W^l(a, b)   = W^eps_{C^l}(p_a^l, p_b^l)                           (entropic Wasserstein, Sinkhorn distance)
     D(a, b)     = 1/|M| sum_l W^l(a, b) / mean_{a'!=b'} W^l(a', b')    (per-layer normalized, symmetric)
     s_x         = softmax_x( -alpha * H_x - beta * log PPL_x )         (competence)
-    tau(t)      = tau0 * IQR_{x in A(t)} D(x, t)
+    tau(t)      = max(tau0 * IQR_{x in A(t)} D(x, t), tau_min)            (D has mean 1: tau_min is a fraction of it)
     w_x(t)      ∝ s_x * exp(-D(x, t) / tau(t)),  x in A(t)
-    S(t)        = smallest subset of A(t) with sum w >= 1 - delta       (only these enter Stage 2)
+    S(t)        = smallest subset of A(t) with sum w >= 1 - delta       (only these enter Step 2)
     flag(t)     = 1 - elig(t)                                           (target-side guard rail)
 
 Who may teach whom (`anchor_rule`):
@@ -40,8 +40,9 @@ class MacroConfig:
     beta: float = 1.0            # weight of log-perplexity in the competence score
     eta_quantile: float = 0.75   # eligibility threshold eta = this quantile of {log PPL_x} (or {H_x}, rule entropy)
     tau0: float = 1.0            # temperature scale (multiplies the IQR of D(., t))
+    tau_min: float = 0.1         # floor of tau(t): IQR is 0 with a single candidate and tiny for tight clusters
     delta: float = 0.1           # S(t) keeps 1 - delta of the mixture mass
-    max_anchors: int = 4         # hard cap on |S(t)| (compute budget of Stage 2)
+    max_anchors: int = 4         # hard cap on |S(t)| (compute budget of Step 2)
     eps: float = 0.05            # Sinkhorn regularization for W^l
     n_iters: int = 200
     debias: bool = False         # Sinkhorn divergence W(a,b) - (W(a,a) + W(b,b)) / 2
@@ -165,8 +166,8 @@ def build_mixture(probe: ProbeResult, D: np.ndarray, cfg: MacroConfig) -> Mixtur
             weights[t], significant[t], taus[t] = {}, [], 0.0
             continue
         d = D[pool, ti]
-        tau = cfg.tau0 * _iqr(d)
-        if tau <= 1e-8:  # degenerate spread (<2 anchors or identical distances)
+        tau = max(cfg.tau0 * _iqr(d), cfg.tau_min)
+        if tau <= 1e-8:  # tau_min = 0 (legacy) and degenerate spread (<2 anchors or identical distances)
             tau = cfg.tau0 * (float(d.std()) if d.std() > 1e-8 else 1.0)
         logits = np.log(np.clip(s[pool], 1e-300, None)) - d / tau
         logits -= logits.max()

@@ -54,6 +54,13 @@ def test_competence_rule_teachers_are_more_competent():
     assert mix.anchors_for("eng_Latn", set(LANGS)) == {}        # English items keep only the LM term
 
 
+def test_tau_has_a_floor():
+    """deu has a single candidate teacher (eng): IQR = 0, so tau falls back to the floor tau_min."""
+    mix = build_mixture(_probe(), _D(), MacroConfig(alpha=0.0, tau_min=0.1))
+    assert mix.significant["deu_Latn"] == ["eng_Latn"] and mix.tau["deu_Latn"] == 0.1
+    assert all(mix.tau[t] >= 0.1 for t in LANGS if mix.significant[t])
+
+
 def test_entropy_rule_reproduces_the_v1_inversion():
     """v1 with per-token perplexities (byte-split scripts look easy) excludes every strong language."""
     per_token = np.array([2.6, 2.0, 1.9, 2.3, 1.2, 3.7, 2.8, 0.94])
@@ -136,4 +143,7 @@ def test_v1_nested_arm_and_its_downstream_jobs_rerun(tmp_path):
     stale = stale_jobs(jobs)
     assert {"align/nested_otmoe/s42", "diag/nested_otmoe/s42", "ft/nested_otmoe/xnli/s42"} <= set(stale), stale
     assert "anchor_rule entropy != competence" in stale["align/nested_otmoe/s42"]
-    assert not {"align/nested_otmoe_en/s42", "ft/nested_otmoe_en/xnli/s42", "align/sara/s42"} & set(stale)
+    # the EN-anchor ablation shares the micro OT: the centered token cost makes it re-run too
+    assert {"align/nested_otmoe_en/s42", "ft/nested_otmoe_en/xnli/s42"} <= set(stale)
+    assert "micro_cost raw != centered" in stale["align/nested_otmoe_en/s42"]
+    assert "align/sara/s42" not in stale

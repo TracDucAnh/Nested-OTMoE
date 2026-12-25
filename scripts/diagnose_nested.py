@@ -87,7 +87,7 @@ def macro_figures(mix: Mixture, fig_dir: str):
     lab = [iso(langs[i]) for i in order]
     fig, ax = plt.subplots(figsize=(max(8, 0.34 * len(langs) + 3), max(7, 0.34 * len(langs) + 2)))
     heatmap(ax, D[np.ix_(order, order)], lab, lab, cbar_label="routing-Wasserstein dissimilarity $D$", fontsize=11)
-    ax.set_title("Language distance in routing space (Stage 1)")
+    ax.set_title("Language distance in routing space (Step 1)")
     save(fig, os.path.join(fig_dir, "macro_language_distance"))
 
     # 3. competence: eligibility signal (eligible / not, threshold eta), the other signal, competence
@@ -118,7 +118,7 @@ def macro_figures(mix: Mixture, fig_dir: str):
     axes[2].set_ylabel("competence $s$")
     axes[2].set_xticks(x)
     axes[2].set_xticklabels([iso(langs[i]) for i in idx], rotation=90, fontsize=13)
-    axes[0].set_title("Stage 0 probing: who can serve as an anchor")
+    axes[0].set_title("Step 0 probing: who can serve as an anchor")
     fig.align_ylabels(axes)
     save(fig, os.path.join(fig_dir, "macro_competence"))
 

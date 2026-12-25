@@ -56,3 +56,25 @@ def test_wasserstein_and_mixture():
         assert 1 <= len(mix.significant[t]) <= 2
     assert mix.anchors_for("d", {"a", "b"})  # renormalized over the anchors present in a tuple
     assert abs(sum(mix.anchors_for("d", {"a", "b"}).values()) - 1) < 1e-9
+
+
+def test_centered_routing_cost_is_zero_iff_the_routings_match():
+    import torch.nn.functional as F
+
+    from otmoe.methods.nested_otmoe.objective import routing_cost
+
+    # 2 experts at distance 1, teacher routing (0.6, 0.4)
+    C = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+    teacher, onehot = torch.tensor([[[0.6, 0.4]]]), torch.tensor([[[1.0, 0.0]]])
+    raw = lambda q: routing_cost(q, C, teacher, centered=False).item()  # noqa: E731
+    cen = lambda q: routing_cost(q, C, teacher).item()                  # noqa: E731
+    assert abs(raw(teacher) - 0.48) < 1e-6 and abs(raw(onehot) - 0.40) < 1e-6   # v1: one-hot beats copying
+    assert cen(teacher) < 1e-7 < cen(onehot)                                       # centered: copying is optimal
+    # in general: 1/2 ||mu(q) - mu(q')||^2 with mu(q) = sum_e q_e r_e / ||r_e||
+    torch.manual_seed(0)
+    r = torch.randn(5, 16)
+    q, qa = F.softmax(torch.randn(2, 3, 5), -1), F.softmax(torch.randn(2, 4, 5), -1)
+    mu, mua = q @ F.normalize(r, dim=-1), qa @ F.normalize(r, dim=-1)
+    expect = 0.5 * ((mu[:, :, None] - mua[:, None]) ** 2).sum(-1)
+    assert torch.allclose(routing_cost(q, cosine_cost(r), qa), expect, atol=1e-5)
+

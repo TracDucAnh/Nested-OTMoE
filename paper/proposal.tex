@@ -19,8 +19,8 @@
 \DeclareMathOperator*{\argmin}{arg\,min}
 \DeclareMathOperator{\IQR}{IQR}
 
-\title{\textbf{Nested-OTMoE}: Multi-Anchor Cross-Lingual Alignment of MoE LLMs\\
-via Nested Optimal Transport over Routing}
+\title{\textbf{Nested-OTMoE}: Multi-Anchor Cross-Lingual Alignment\\
+of MoE LLMs via Nested Optimal Transport over Routing}
 \author{Project proposal}
 \date{}
 
@@ -38,8 +38,8 @@ anchor languages} picked per target. A \emph{macro} optimal-transport (OT) level
 Wasserstein distance between their routing distributions under the geometry of the experts. It then keeps as
 teachers only languages that model the same content better than the target, and weights them by competence and
 routing proximity. A \emph{micro} OT level matches the target sentence's tokens to the tokens of each anchor
-translation in an $N$-way parallel record and minimizes the expected expert-geometry cost of their routing
-decisions. Alignment is task-free and runs before English fine-tuning. It is evaluated under one shared budget
+translation in an $N$-way parallel record and minimizes the distance between their routing decisions under the
+expert geometry. Alignment is task-free and runs before English fine-tuning. It is evaluated under one shared budget
 against prior work on XTREME and zero-shot LLM benchmarks.
 \end{abstract}
 
@@ -58,8 +58,10 @@ routing changes only through the hidden states that reach it.
 
 %=====================================================================================================
 \section{Method}
+The method has three steps. Steps 0--1 run once before training, and Step 2 is the training loss. All three
+belong to \emph{Stage 1 (align)} of the experimental protocol (Section~\ref{sec:protocol}).
 
-\paragraph{Stage 0 -- probing (base model, no gradient).}
+\paragraph{Step 0 -- probing (base model, no gradient).}
 For each language $x$, take $n=200$ probe sentences $U_x$ from the shared set. Each is paired with its English
 translation $\mathrm{en}(u)$.
 \begin{align*}
@@ -72,55 +74,8 @@ translation $\mathrm{en}(u)$.
 The parallel denominator makes $\PPL$ comparable across scripts. Per-token perplexity is not, because it
 rewards byte-split scripts.
 
-\paragraph{Stage 1 -- macro OT: who teaches whom.}
-\begin{align*}
-  W^l(a,b) &= \big\langle C^l,\pi^\star\big\rangle,\quad
-     \pi^\star=\argmin_{\pi\in\Pi(p^l_a,p^l_b)} \langle C^l,\pi\rangle-\varepsilon_{\mathrm{mac}}H(\pi)
-     && (\varepsilon_{\mathrm{mac}}{=}0.05,\ 200\text{ Sinkhorn it.})\\
-  D(a,b) &= \tfrac{1}{|\M|}\textstyle\sum_{l\in\M} W^l(a,b)\,\big/\,\operatorname{mean}_{a'\neq b'}W^l(a',b')
-     && \text{(layer-normalized dissimilarity)}\\
-  s_x &= \operatorname{softmax}_x\!\big(-\beta\,\PPL_x\big)
-     && \text{(competence, } \beta{=}1)\\
-  \mathrm{elig}(x) &= \mathbf{1}\big[\PPL_x\le Q_{0.75}(\{\PPL_y\}_y)\big]
-     && \text{(least competent 25\% never teach)}\\
-  A(t) &= \{x\neq t:\ \mathrm{elig}(x),\ \PPL_x<\PPL_t\}
-     && \text{(a teacher is more competent than } t)\\
-  w_x(t) &= \frac{s_x\,\exp(-D(x,t)/\tau(t))}{\sum_{y\in A(t)} s_y\,\exp(-D(y,t)/\tau(t))},\quad
-     \tau(t)=\tau_0\IQR_{x\in A(t)}D(x,t)
-\end{align*}
-with $\tau_0=1$.
-$S(t)\subseteq A(t)$ holds the top-weighted anchors until $\sum_{S(t)}w\ge 1-\delta$ or $|S(t)|=4$
-($\delta=0.1$). In a record, the weights are renormalized over the anchors the record contains:
-$\tilde w_x(t)$. All of this is computed once on the base model and held constant during training. The most
-competent language (English) has $A(t)=\emptyset$ and keeps only the LM and load-balancing terms.
-\emph{Ablation} \texttt{nested\_otmoe\_en}: $S(t)=\{\mathrm{en}\}$, $\tilde w=1$.
-
-\paragraph{Stage 2 -- micro OT: token-level routing alignment.}
-For an item with target sentence $y^t$ ($n$ tokens) and anchor translation $y^x$, $x\in S(t)$ ($m$ tokens):
-$q^l_i=g^l(h^l_i)$ comes from the model being trained, and $\bar q^l_j$ from a forward pass of the anchor with
-no gradient and no dropout (a detached teacher).
-\begin{align*}
-  \kappa^{l,x}_{ij} &= {q^l_i}^{\!\top} C^l\,\bar q^l_j
-     && \text{(expected expert distance of two routing decisions)}\\
-  \gamma^{l,x} &= \argmin_{\gamma\in\Pi(\frac1n\mathbf 1_n,\frac1m\mathbf 1_m)}
-     \langle \sg(\kappa^{l,x}),\gamma\rangle-\varepsilon_{\mathrm{mic}}H(\gamma)
-     && (\varepsilon_{\mathrm{mic}}{=}0.1,\ 20\text{ it., no gradient})\\
-  \mathcal L_{\mathrm{OT}}(t) &= \textstyle\sum_{l\in\M}\sum_{x\in S(t)}\tilde w_x(t)\,
-     \big\langle \gamma^{l,x},\,\kappa^{l,x}\big\rangle
-\end{align*}
-\vspace{-1.2em}
-\paragraph{Objective.}
-\[
-  \mathcal L \;=\; \lambda_{\mathrm{LM}}\,\mathcal L_{\mathrm{LM}}(y^t)
-  \;+\;\lambda_{\mathrm{LB}}\,\mathcal L_{\mathrm{LB}}
-  \;+\;\lambda_{\mathrm{OT}}\;\operatorname{mean}_{\text{batch}}\mathcal L_{\mathrm{OT}}(t),
-  \qquad \lambda_{\mathrm{LM}}{=}1,\ \lambda_{\mathrm{LB}}{=}0.01\ (\text{all MoE layers}),\ \lambda_{\mathrm{OT}}{=}0.1 .
-\]
-Gradients flow only through the target routing $q^l_i$. The anchors, the plans $\gamma$, and the macro weights
-are constants.
-
 %=====================================================================================================
-\begin{figure}[t]
+\begin{figure}[!t]
 \centering
 \begin{tikzpicture}[
   font=\footnotesize, >=Stealth,
@@ -129,7 +84,7 @@ are constants.
   lang/.style={circle, draw, minimum size=6.5mm, inner sep=0pt, font=\scriptsize},
   tok/.style={draw, minimum width=5mm, minimum height=4mm, inner sep=0pt, font=\scriptsize},
 ]
-% ---------------- Stage 0
+% ---------------- Step 0
 \node[box] (rec) {$N$-way record\\[1pt] en $\cdot$ fr $\cdot$ de $\cdot$ zh $\cdot$ sw $\cdot$\,\dots};
 \node[box, below=5mm of rec] (sig) {routing signature $p^l_x$\\[-1pt]
   \begin{tikzpicture}[scale=.18]
@@ -138,10 +93,10 @@ are constants.
 \node[box, below=3mm of sig] (ppl) {$\PPL_x$ (per English token)};
 \draw[->] (rec) -- (sig);
 \begin{scope}[on background layer]
-  \node[stage, fit=(rec)(sig)(ppl), label={[font=\small\bfseries]above:Stage 0: probe}] (s0) {};
+  \node[stage, fit=(rec)(sig)(ppl), label={[font=\small\bfseries]above:Step 0: probe}] (s0) {};
 \end{scope}
 
-% ---------------- Stage 1 (language graph around target t)
+% ---------------- Step 1 (language graph around target t)
 \begin{scope}[xshift=5.7cm, yshift=-1.3cm]
   \node[lang, fill=black!75, text=white] (t) at (0,0) {$t$};
   \node[lang, fill=blue!25]  (a1) at (-1.6, 1.0) {en};
@@ -160,10 +115,10 @@ are constants.
      {dashed: not eligible\\ $A(t)$: eligible and $\PPL_x<\PPL_t$\\ $w_x(t)\propto s_x e^{-D(x,t)/\tau(t)}$, keep $S(t)$, $|S|\le4$};
 \end{scope}
 \begin{scope}[on background layer]
-  \node[stage, fit={(3.05,0.55) (8.35,-4.25)}, label={[font=\small\bfseries]above:Stage 1: macro OT}] (s1) {};
+  \node[stage, fit={(3.05,0.55) (8.35,-4.25)}, label={[font=\small\bfseries]above:Step 1: macro OT}] (s1) {};
 \end{scope}
 
-% ---------------- Stage 2 (token plan between target and anchor)
+% ---------------- Step 2 (token plan between target and anchor)
 \begin{scope}[xshift=10.55cm, yshift=-0.4cm]
   \foreach \i in {1,...,4} \node[tok, fill=black!12] (y\i) at (0,-\i*0.62) {$y^t_{\i}$};
   \foreach \j in {1,...,5} \node[tok, fill=blue!15] (x\j) at (2.6,-\j*0.52+0.08) {$y^x_{\j}$};
@@ -172,11 +127,11 @@ are constants.
   \node[font=\scriptsize] at (0,-0.05) {target $q^l_i$};
   \node[font=\scriptsize] at (2.6,0.05) {anchor $\bar q^l_j$ (sg)};
   \node[font=\scriptsize, align=center] at (1.3,-3.35)
-     {$\kappa_{ij}=q_i^{\top}C^l\bar q_j$, plan $\gamma$ (Sinkhorn)\\
+     {$\kappa_{ij}=\frac12\|\mu(q_i)-\mu(\bar q_j)\|^2$, plan $\gamma$\\
       $\mathcal L_{\mathrm{OT}}=\sum_l\sum_{x\in S(t)}\tilde w_x\langle\gamma,\kappa\rangle$};
 \end{scope}
 \begin{scope}[on background layer]
-  \node[stage, fit={(9.6,0.55) (13.9,-4.25)}, label={[font=\small\bfseries]above:Stage 2: micro OT}] (s2) {};
+  \node[stage, fit={(9.6,0.55) (13.9,-4.25)}, label={[font=\small\bfseries]above:Step 2: micro OT}] (s2) {};
 \end{scope}
 
 \draw[->, thick] (s0.east) -- node[above, font=\scriptsize]{$p,\PPL$} (s0.east -| s1.west);
@@ -188,14 +143,70 @@ are constants.
 \node[font=\scriptsize, below=1.5mm of loss]
    {expert geometry $C^l_{ee'}=1-\cos(r^l_e,r^l_{e'})$ is shared by both OT levels};
 \end{tikzpicture}
-\caption{Nested-OTMoE. Stage~0 probes the base model once. Stage~1 picks per-target anchor mixtures from the
-languages that are eligible and more competent than the target, using the routing-space Wasserstein
-dissimilarity $D$. Stage~2 aligns token-level routing to each anchor translation of the same record.}
+\caption{Nested-OTMoE, the three steps inside protocol Stage~1 (align). Step~0 probes the base model once.
+Step~1 picks per-target anchor mixtures from the languages that are eligible and more competent than the target,
+using the routing-space Wasserstein dissimilarity $D$. Step~2 aligns token-level routing to each anchor
+translation of the same record.}
 \label{fig:method}
 \end{figure}
 
+\paragraph{Step 1 -- macro OT: who teaches whom.}
+\begin{align*}
+  W^l(a,b) &= \big\langle C^l,\pi^\star\big\rangle,\quad
+     \pi^\star=\argmin_{\pi\in\Pi(p^l_a,p^l_b)} \langle C^l,\pi\rangle-\varepsilon_{\mathrm{mac}}H(\pi)
+     && (\varepsilon_{\mathrm{mac}}{=}0.05,\ 200\text{ Sinkhorn it.})\\
+  D(a,b) &= \tfrac{1}{|\M|}\textstyle\sum_{l\in\M} W^l(a,b)\,\big/\,\operatorname{mean}_{a'\neq b'}W^l(a',b')
+     && \text{(layer-normalized dissimilarity)}\\
+  s_x &= \operatorname{softmax}_x\!\big(-\beta\,\PPL_x\big)
+     && \text{(competence, } \beta{=}1)\\
+  \mathrm{elig}(x) &= \mathbf{1}\big[\PPL_x\le Q_{0.75}(\{\PPL_y\}_y)\big]
+     && \text{(least competent 25\% never teach)}\\
+  A(t) &= \{x\neq t:\ \mathrm{elig}(x),\ \PPL_x<\PPL_t\}
+     && \text{(a teacher is more competent than } t)\\
+  w_x(t) &= \frac{s_x\,\exp(-D(x,t)/\tau(t))}{\sum_{y\in A(t)} s_y\,\exp(-D(y,t)/\tau(t))}
+     && \text{(anchor weights)}\\
+  \tau(t) &= \max\!\big(\tau_0\IQR_{x\in A(t)}D(x,t),\ \tau_{\min}\big)
+     && \text{(temperature with a floor)}
+\end{align*}
+with $\tau_0=1$ and $\tau_{\min}=0.1$. $D$ has mean~1, so the floor is 10\% of the mean dissimilarity. It is
+needed because the IQR is $0$ when $|A(t)|=1$ (the second most competent language) and tiny for tight clusters.
+$S(t)\subseteq A(t)$ holds the top-weighted anchors until $\sum_{S(t)}w\ge 1-\delta$ or $|S(t)|=4$
+($\delta=0.1$). In a record, the weights are renormalized over the anchors the record contains:
+$\tilde w_x(t)$. All of this is computed once on the base model and held constant during training. The most
+competent language (English) has $A(t)=\emptyset$ and keeps only the LM and load-balancing terms.
+\emph{Ablation} \texttt{nested\_otmoe\_en}: $S(t)=\{\mathrm{en}\}$, $\tilde w=1$.
+
+\paragraph{Step 2 -- micro OT: token-level routing alignment.}
+For an item with target sentence $y^t$ ($n$ tokens) and anchor translation $y^x$, $x\in S(t)$ ($m$ tokens):
+at layer $l\in\M$, $q_i=g^l(h^l_i)$ comes from the model being trained, and $\bar q_j$ from a forward pass of the
+anchor with no gradient and no dropout (a detached teacher).
+\begin{align*}
+  \kappa^{l,x}_{ij} &= q_i^{\top} C^l\,\bar q_j-\tfrac12\,q_i^{\top} C^l q_i-\tfrac12\,\bar q_j^{\top} C^l\,\bar q_j
+     && \text{(centered token cost)}\\
+  &= \tfrac12\big\|\mu^l(q_i)-\mu^l(\bar q_j)\big\|^2
+     && \mu^l(q)=\textstyle\sum_e q_e\, r^l_e/\|r^l_e\|\\
+  \gamma^{l,x} &= \argmin_{\gamma\in\Pi(\frac1n\mathbf 1_n,\frac1m\mathbf 1_m)}
+     \langle \sg(\kappa^{l,x}),\gamma\rangle-\varepsilon_{\mathrm{mic}}H(\gamma)
+     && (\varepsilon_{\mathrm{mic}}{=}0.1,\ 20\text{ it., no gradient})\\
+  \mathcal L_{\mathrm{OT}}(t) &= \textstyle\sum_{l\in\M}\sum_{x\in S(t)}\tilde w_x(t)\,
+     \big\langle \gamma^{l,x},\,\kappa^{l,x}\big\rangle
+\end{align*}
+\vspace{-1.2em}
+\paragraph{Objective.}
+\[
+  \mathcal L \;=\; \lambda_{\mathrm{LM}}\,\mathcal L_{\mathrm{LM}}(y^t)
+  \;+\;\lambda_{\mathrm{LB}}\,\mathcal L_{\mathrm{LB}}
+  \;+\;\lambda_{\mathrm{OT}}\;\operatorname{mean}_{\text{batch}}\mathcal L_{\mathrm{OT}}(t),
+  \qquad \lambda_{\mathrm{LM}}{=}1,\ \lambda_{\mathrm{LB}}{=}0.01\ (\text{all MoE layers}),\ \lambda_{\mathrm{OT}}{=}0.1 .
+\]
+Gradients flow only through the target routing $q_i$. The anchors, the plans $\gamma$, and the macro weights
+are constants. The token cost $\kappa$ is $0$ exactly when the two routings agree under the expert geometry.
+The raw expected cost $q^\top C\bar q$ would not work: it is linear in $q$, so its minimum is a one-hot routing,
+not $q=\bar q$. The two subtracted terms depend only on $i$ or only on $j$, so they leave the OT plan unchanged.
+
+
 %=====================================================================================================
-\section{Experimental protocol}
+\section{Experimental protocol}\label{sec:protocol}
 \begin{itemize}
   \item \textbf{Pipeline.} Stage~1 align (task-free, one shared budget) $\to$ Stage~2 representation (Tatoeba
         and BUCC retrieval, routing divergence) $\to$ Stage~3 XTREME (merge the align adapter, add a new LoRA and
@@ -225,10 +236,16 @@ dissimilarity $D$. Stage~2 aligns token-level routing to each anchor translation
         retrieval before any fine-tuning (Stage~2).
 \end{enumerate}
 
-\paragraph{Design note (anchor rule).} An earlier rule used routing entropy as competence. On Granite-3B that
-rule is inverted: high-resource languages spread over many experts, so it excluded English, French, Spanish,
-German, Chinese and the other strong languages from teaching. The current rule uses only parallel log-PPL and
-requires the teacher to be more competent than its target. The old rule is kept as an ablation
-(\texttt{anchor\_rule: entropy}).
+\paragraph{Design notes (v2; the v1 choices are kept as ablations).}
+\begin{itemize}
+  \item \emph{Anchor rule.} An earlier rule used routing entropy as competence. On Granite-3B that rule is
+        inverted: high-resource languages spread over many experts, so it excluded English, French, Spanish,
+        German, Chinese and the other strong languages from teaching. The current rule uses only parallel log-PPL
+        and requires the teacher to be more competent than its target (\texttt{anchor\_rule: entropy} restores
+        the old rule).
+  \item \emph{Token cost.} The earlier $\kappa=q^\top C\bar q$ rewarded collapse. Example: two experts at distance
+        1 and $\bar q=(0.6,0.4)$. Copying the teacher costs $0.48$, while putting all mass on expert~1 costs
+        $0.40$. The centered cost gives $0$ and $0.16$ (\texttt{micro\_cost: raw} restores the old cost).
+\end{itemize}
 
 \end{document}

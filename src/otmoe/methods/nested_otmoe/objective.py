@@ -1,4 +1,4 @@
-"""Nested-OTMoE align step (Stage 2, micro level) + the Stage 0/1 discovery it depends on.
+"""Nested-OTMoE align step (Step 2, micro level) + the Step 0/1 discovery it depends on.
 
 N-way role rotation: the align pool is every (tuple, target language t) pair of the N-way corpus, so each
 language of a tuple takes the target role in turn and the other languages of the same tuple are candidate
@@ -6,7 +6,12 @@ anchors. Per item, only the significant anchors S(t) present in the tuple are us
 
 For a target sentence u^t and anchor sentence u^x, at every layer l in M:
     q_k = g^l(h_{u^t,k}),  q'_k' = g^l(h_{u^x,k'})        (router softmax, E-dim)
-    kappa^l(k, k') = q_k^T C^l q'_k'
+    kappa^l(k, k') = q_k^T C^l q'_k' - 1/2 q_k^T C^l q_k - 1/2 q'_k'^T C^l q'_k'      (micro_cost centered)
+                   = 1/2 || mu(q_k) - mu(q'_k') ||^2,   mu(q) = sum_e q_e r_e / ||r_e||  (C^l = 1 - cos of the rows r_e)
+    It is 0 iff the two routing decisions coincide (up to the router geometry). The raw expected cost q^T C q'
+    (micro_cost raw, v1) is linear in q, so its minimum is a one-hot routing, not q = q': it rewards collapsing
+    onto the expert closest to the teacher instead of matching the teacher. The subtracted terms only depend on
+    k or on k', so the OT plan is the same; only the value (and the gradient w.r.t. q) changes.
     gamma* = argmin_gamma <kappa^l, gamma> - eps H(gamma) + rho KL(gamma || gamma0)   (uniform token marginals)
     L^l_OT(t, x) = <kappa^l, gamma*>
 gamma* is computed without gradient (envelope theorem: d/dkappa of the OT value is gamma*); anchors are the
@@ -47,8 +52,8 @@ DEFAULT_LANGUAGES = [
 
 
 def add_discovery_args(parser: argparse.ArgumentParser) -> None:
-    """Stage 0 + 1 (shared by scripts/train.py and scripts/probe.py)."""
-    g = parser.add_argument_group("Nested-OTMoE: Stage 0/1 (probing, dissimilarity, mixture)")
+    """Step 0 + 1 (shared by scripts/train.py and scripts/probe.py)."""
+    g = parser.add_argument_group("Nested-OTMoE: Step 0/1 (probing, dissimilarity, mixture)")
     g.add_argument("--languages", nargs="+", default=DEFAULT_LANGUAGES, help="language set Lambda (FLORES codes)")
     g.add_argument("--ot_layers", default=None, help="0-indexed middle band M for OT (default: the LoRA band)")
     g.add_argument("--align_data_dir", default="data/processed_alignment")
@@ -67,6 +72,7 @@ def add_discovery_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--beta", type=float, default=1.0)
     g.add_argument("--eta_quantile", type=float, default=0.75)
     g.add_argument("--tau0", type=float, default=1.0)
+    g.add_argument("--tau_min", type=float, default=0.1, help="floor of tau(t) (D has mean 1); 0 = v1 (no floor)")
     g.add_argument("--delta", type=float, default=0.1)
     g.add_argument("--max_anchors", type=int, default=4)
     g.add_argument("--macro_eps", type=float, default=0.05)
@@ -76,12 +82,12 @@ def add_discovery_args(parser: argparse.ArgumentParser) -> None:
 
 def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
     add_discovery_args(parser)
-    g = parser.add_argument_group("Nested-OTMoE: Stage 2 (token-level OT alignment)")
+    g = parser.add_argument_group("Nested-OTMoE: Step 2 (token-level OT alignment)")
     g.add_argument("--align_sources", nargs="+", default=["flores", "ntrex", "ted"])
     g.add_argument("--max_records", nargs="*", default=["ted=20000"], help="per-source caps, e.g. ted=20000")
     g.add_argument("--target_languages", nargs="*", default=None, help="languages taking the target role (default Lambda)")
-    g.add_argument("--mixture_path", default=None, help="reuse a mixture.json from scripts/probe.py (skip Stage 0/1)")
-    g.add_argument("--refresh_every", type=int, default=0, help="recompute Stage 0/1 every K optimizer steps (0: never)")
+    g.add_argument("--mixture_path", default=None, help="reuse a mixture.json from scripts/probe.py (skip Step 0/1)")
+    g.add_argument("--refresh_every", type=int, default=0, help="recompute Step 0/1 every K optimizer steps (0: never)")
     g.add_argument("--refresh_probe_samples", type=int, default=64)
     g.add_argument("--align_batch_size", type=int, default=32, help="(tuple, target) items per rank per align step")
     g.add_argument("--align_micro_batch_size", type=int, default=8,
@@ -92,6 +98,8 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--target_balance", action=argparse.BooleanOptionalAction, default=True,
                    help="each target language gets the same share of align items")
     g.add_argument("--micro_eps", type=float, default=0.1)
+    g.add_argument("--micro_cost", default="centered", choices=["centered", "raw"],
+                   help="token cost: centered = 1/2 ||mu(q) - mu(q')||^2 (0 iff the routings match); raw = q^T C q' (v1)")
     g.add_argument("--micro_iters", type=int, default=20)
     g.add_argument("--prior", default="none", choices=["none", "diagonal"], help="KL prior gamma0 (fast_align-style)")
     g.add_argument("--prior_rho", type=float, default=0.0)
@@ -106,16 +114,27 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
                    help="OT weight of targets with flag(t)=0 (already competent); 1.0 disables the guard rail")
 
 
+def routing_cost(q_t: torch.Tensor, cost: torch.Tensor, q_a: torch.Tensor, centered: bool = True) -> torch.Tensor:
+    """q_t [N, T, E], cost C^l [E, E], q_a [N, T', E] -> kappa [N, T, T'] (module docstring)."""
+    kappa = q_t @ cost @ q_a.transpose(1, 2)
+    if not centered:
+        return kappa
+    self_t = 0.5 * ((q_t @ cost) * q_t).sum(-1)    # [N, T]
+    self_a = 0.5 * ((q_a @ cost) * q_a).sum(-1)    # [N, T']
+    return (kappa - self_t.unsqueeze(2) - self_a.unsqueeze(1)).clamp_min(0.0)
+
+
 def macro_config(args) -> MacroConfig:
     return MacroConfig(alpha=args.alpha, beta=args.beta, eta_quantile=args.eta_quantile, tau0=args.tau0,
                        delta=args.delta, max_anchors=args.max_anchors, eps=args.macro_eps, n_iters=args.macro_iters,
-                       debias=args.debias, anchor_rule=getattr(args, "anchor_rule", "entropy"))
+                       debias=args.debias, anchor_rule=getattr(args, "anchor_rule", "entropy"),
+                       tau_min=getattr(args, "tau_min", 0.0))
 
 
 def discover_mixture(model, decoder, lm_head, tokenizer, gates, ot_layers: Sequence[int], languages: Sequence[str],
                      args, info: DistInfo, n_probe: int, cost: Optional[torch.Tensor] = None,
                      records: Optional[Sequence[Dict[str, str]]] = None):
-    """Stage 0 (sharded over ranks) + Stage 1. Returns (probe, cost, mixture), identical on every rank.
+    """Step 0 (sharded over ranks) + Step 1. Returns (probe, cost, mixture), identical on every rank.
     `records` (clean protocol: the shared alignment set) replaces the probe source on disk."""
     ref = ENGLISH if args.ppl_unit == "parallel" else None   # parallel unit: English sentence of each record
     got = probe_texts_from_records(records, languages, n_probe, args.seed, reference=ref) if records is not None \
@@ -125,7 +144,7 @@ def discover_mixture(model, decoder, lm_head, tokenizer, gates, ot_layers: Seque
     centroids = cost is None and args.expert_repr == "centroid"
     part = probe_languages(model, decoder, lm_head, tokenizer, gates, ot_layers, mine, info.device,
                            args.probe_batch_size, args.probe_max_length, args.ppl_unit, centroids,
-                           desc=f"stage0 probe [rank {info.rank}]",
+                           desc=f"step0 probe [rank {info.rank}]",
                            refs_by_lang={l: refs[l] for l in mine} if refs else None) if mine else None
     probe = ProbeResult.merge(all_gather_objects(part, info)).reorder(list(texts))
     if cost is None:
@@ -162,7 +181,7 @@ class NestedOTMoEObjective(AlignObjective):
         self.mixture_dir = os.path.join(ctx.output_dir, "mixture")
         os.makedirs(self.mixture_dir, exist_ok=True)
 
-        # Stage 0/1. The mixture is a property of the BACKBONE: discovery runs with the adapter disabled (identical
+        # Step 0/1. The mixture is a property of the BACKBONE: discovery runs with the adapter disabled (identical
         # to a fresh run, where LoRA B = 0), and a resumed run reloads the mixture it trained with instead of
         # re-discovering it on the half-trained model.
         resumed = self._resumed_mixture()
@@ -350,7 +369,7 @@ class NestedOTMoEObjective(AlignObjective):
             per_item = torch.zeros(B, device=dev)
             for li, l in enumerate(self.ot_layers):
                 q_t = F.softmax(tap.logits[l].float(), dim=-1).view(B, T, -1)[item_idx]  # [Na, Tt, E]
-                kappa = q_t @ self.cost_dev[li] @ q_anc[l].transpose(1, 2)              # [Na, Tt, Ta]
+                kappa = routing_cost(q_t, self.cost_dev[li], q_anc[l], a.micro_cost == "centered")  # [Na, Tt, Ta]
                 with torch.no_grad():
                     plan, _ = entropic_ot(kappa.detach(), a_marg, b_marg, a.micro_eps, a.micro_iters,
                                           log_prior, a.prior_rho)

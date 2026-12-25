@@ -1,4 +1,4 @@
-"""Stage 0 -- competence probing (no gradient, unlabeled text only).
+"""Step 0 -- competence probing (no gradient, unlabeled text only).
 
 For every language x and middle-band layer l:
     routing signature   p_x^l = E_{u ~ D_x, k ~ u}[ g^l(h_{u,k}) ]            (token-level expectation)

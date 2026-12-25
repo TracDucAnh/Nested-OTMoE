@@ -76,7 +76,9 @@ def _same(a, b) -> bool:
 # resume it. key -> value assumed when an older config.yaml lacks the key (None: compare only when present).
 METHOD_KEYS = {
     "nested_otmoe": {"anchor_rule": "entropy", "ppl_unit": None, "alpha": None, "beta": None, "eta_quantile": None,
-                     "tau0": None, "delta": None, "max_anchors": None, "probe_samples": None},
+                     "tau0": None, "tau_min": 0.0, "delta": None, "max_anchors": None, "probe_samples": None,
+                     "micro_cost": "raw"},
+    "nested_otmoe_en": {"micro_cost": "raw"},   # same micro OT, fixed English anchor
 }
 
 

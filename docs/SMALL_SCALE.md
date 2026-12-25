@@ -280,35 +280,37 @@ variants:
   arm train bây giờ. Chạy lại lệnh với `--archive_stale`: các thư mục này được đổi tên thành
   `<dir>.stale-<thời gian>` và được train lại; khi job chạy lại xong thành công, bản `.stale-*` bị xoá (dòng
   `[clean] ...` trong log), chỉ kết quả mới ở lại. Thêm `--dry_run` để xem trước danh sách (không đổi tên gì).
-- **Cập nhật 25/12/2026: train lại Nested-OTMoE (cách chọn anchor v2) và đo lại Stage 2.** Sau `git pull`,
-  `run_plan` báo hai loại `[stale]`:
-  - `align/nested_otmoe/s42: alpha 1.0 != 0.0, anchor_rule entropy != competence, ppl_unit token != parallel`:
-    Nested-OTMoE đã train theo cách chọn anchor cũ (`CLEAN_PROTOCOL.md` §11 mục 14). Kéo theo là mọi job dùng
-    adapter của nó: `diag/nested_otmoe`, và `ft/…`, `zeroshot/…` của `nested_otmoe` nếu đã chạy.
-  - `represent/<arm>/s42: retrieval protocol v1-mean-rawcos != v2-skipfirst-center`: Stage 2 của cả 8 arm đo
+- **Cập nhật 25/12/2026: train lại Nested-OTMoE và bản ablation EN, rồi đo lại Stage 2.** Sau `git pull`,
+  `run_plan` báo ba loại `[stale]`:
+  - `align/nested_otmoe/s42: alpha 1.0 != 0.0, anchor_rule entropy != competence, ppl_unit token != parallel,
+    tau_min 0.0 != 0.1, micro_cost raw != centered`. Nested-OTMoE đã train theo cách chọn anchor cũ và chi phí
+    token cũ (`CLEAN_PROTOCOL.md` §11 mục 14). Kéo theo là mọi job dùng adapter của nó: `diag/nested_otmoe`, và
+    `ft/…`, `zeroshot/…` của `nested_otmoe` nếu đã chạy.
+  - `align/nested_otmoe_en/s42: micro_cost raw != centered`. Bản ablation dùng cùng micro OT, nên train lại để
+    vẫn chỉ khác phương pháp chính ở phần anchor. Các job xây trên adapter của nó cũng chạy lại.
+  - `represent/<arm>/s42: retrieval protocol v1-mean-rawcos != v2-skipfirst-center`. Stage 2 của cả 8 arm đo
     bằng phép đo retrieval cũ, bị suy biến (§11 mục 13).
 
-  Các arm khác (`cpt`, `afp`, `sara`, `router_align`, `hidden_ot`, `nested_otmoe_en`) giữ nguyên adapter.
-  Kết quả Stage 3–4 đã xong của chúng vẫn hợp lệ, vì code fine-tune/zero-shot không đổi. Chỉ cần **một lệnh**:
+  Năm baseline (`cpt`, `afp`, `sara`, `router_align`, `hidden_ot`) giữ nguyên adapter, và kết quả Stage 3–4 đã
+  xong của chúng vẫn hợp lệ. Chạy Stage 1 và 2:
   ```bash
   git pull
-  python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --archive_stale --dry_run   # xem trước
-  python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --archive_stale
+  python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1,2 --archive_stale --dry_run   # xem trước
+  python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1,2 --archive_stale
   ```
-  - `--archive_stale` đổi tên các thư mục cũ thành `<dir>.stale-<thời gian>`; mỗi job chạy lại xong thì bản cũ
+  - `--stages 1,2` dừng sau Stage 2. Bỏ cờ này (hoặc chạy lại lệnh không có nó) để chạy tiếp Stage 3–5.
+  - `--archive_stale` đổi tên các thư mục cũ thành `<dir>.stale-<thời gian>`. Mỗi job chạy lại xong thì bản cũ
     của nó bị xoá (`[clean] ...`), chỉ kết quả mới ở lại.
-  - Stage 1 chỉ train lại `nested_otmoe` (khoảng 2,3 giờ). Log in bảng anchor mới (`anchor mixtures`). Kiểm tra:
-    tiếng Anh không có thầy; afr ← nld/deu/…; jpn ← zho.
-  - Lần chạy mới xoá file cũ trong repo HF `<namespace>/otmoe-granite3b-nested_otmoe-s42` trước khi push, nên
-    adapter trên HF là bản mới hoàn toàn; bản cũ vẫn còn trong lịch sử commit của repo.
+  - Stage 1 train lại `nested_otmoe` và `nested_otmoe_en`, khoảng 2–2,5 giờ mỗi job, chạy song song nếu có từ 2
+    GPU. Log in bảng anchor mới (`anchor mixtures`). Cần thấy: tiếng Anh không có thầy; afr ← nld/deu/…; jpn ← zho.
+  - Lần chạy mới xoá file cũ trong repo HF `<namespace>/otmoe-granite3b-<arm>-s42` trước khi push, nên adapter
+    trên HF là bản mới hoàn toàn. Bản cũ vẫn còn trong lịch sử commit của repo.
   - Stage 2 chạy lại cả 8 job represent (khoảng 45 phút mỗi job) và `diag/nested_otmoe`, rồi `collect/represent`
-    push lại `granite3b/` lên HF (ghi đè cả thư mục).
-  - Stage 3–4 chạy các job còn thiếu (của `nested_otmoe` và mọi job chưa chạy); cuối cùng `collect` push bản
-    đầy đủ, ghi đè.
-  - Đang có một `run_plan` khác chạy Stage 3? Dừng nó trước (Ctrl-C; job đang dở sẽ được chạy lại), rồi chạy
-    lệnh trên.
+    push lại `granite3b/` lên HF, ghi đè cả thư mục.
+  - Đang có một `run_plan` khác chạy? Dừng nó trước (Ctrl-C; job đang dở sẽ được chạy lại), rồi chạy lệnh trên.
   - Trong `results.json` mới của Stage 2: `retrieval_protocol` = `v2-skipfirst-center`, số cũ nằm dưới khoá
-    `raw`. Trong `align/nested_otmoe/s42/config.yaml`: `anchor_rule: competence`.
+    `raw`. Trong `align/nested_otmoe/s42/config.yaml`: `anchor_rule: competence`, `tau_min: 0.1`,
+    `micro_cost: centered`.
 - `report.md` chỉ gồm các arm có trong pool của plan (`protocol.json`). Kết quả cũ của arm đã bỏ khỏi pool (ví
   dụ `midalign`) bị bỏ qua, log có dòng `[collect] ignoring arms outside the plan's pool`.
 - OOM: trước khi train, job đã dò bộ nhớ và tự chọn micro-batch / gradient checkpointing (mục 4.2, dòng
