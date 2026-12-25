@@ -70,7 +70,7 @@ class Job:
         return os.path.join(self.out_dir, "DONE.json")
 
     def is_done(self) -> bool:
-        return os.path.exists(self.done_path)
+        return not getattr(self, "pretend_pending", False) and os.path.exists(self.done_path)
 
 
 def load_plan(path: str) -> dict:
@@ -304,14 +304,29 @@ def budget_mismatch(job: Job) -> Dict[str, tuple]:
     return budget_diff(used, _cmd_values(job.build()))
 
 
+def represent_outdated(job: Job) -> Optional[str]:
+    """Reason why a finished represent job was measured under another retrieval protocol, else None."""
+    from otmoe.config import REPRESENT_PROTOCOL
+
+    path = os.path.join(job.out_dir, "results.json")
+    if job.kind != "represent" or not job.is_done() or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        used = json.load(f).get("retrieval_protocol", "v1-mean-rawcos")
+    return None if used == REPRESENT_PROTOCOL else f"retrieval protocol {used} != {REPRESENT_PROTOCOL}"
+
+
 def stale_jobs(jobs: Dict[str, Job]) -> Dict[str, str]:
-    """Finished jobs that are not comparable with the current plan: align jobs with another budget, and every
-    finished job that (transitively) uses their adapter. -> {job id: reason}"""
+    """Finished jobs that are not comparable with the current plan: align jobs with another budget, every finished
+    job that (transitively) uses their adapter, and represent jobs measured under another retrieval protocol.
+    -> {job id: reason}"""
     stale = {}
     for j, job in jobs.items():
         mm = budget_mismatch(job)     # finished or partly trained
         if mm:
             stale[j] = ", ".join(f"{k} {u} != {w}" for k, (u, w) in sorted(mm.items()))
+        elif represent_outdated(job):
+            stale[j] = represent_outdated(job)
     changed = True
     while changed:
         changed = False
@@ -439,6 +454,25 @@ def running_elsewhere(job: Job) -> bool:
     return age < STALE_S
 
 
+def drop_stale_archives(job: Job, print_fn=print) -> List[str]:
+    """Once a job that was archived as stale (<out_dir>.stale-<time>, run_plan.py --archive_stale) has finished
+    again, its old results are deleted: only the new run stays. Nothing is deleted before the new run is done, so
+    a failed re-run still leaves the old results in place. -> removed paths"""
+    import glob
+    import shutil
+
+    removed = []
+    if job.kind == "collect" or not job.is_done():
+        return removed
+    for d in sorted(glob.glob(glob.escape(job.out_dir.rstrip("/")) + ".stale-*")):
+        if os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+            removed.append(d)
+    if removed:
+        print_fn(f"[clean] {job.id}: removed the old results of the stale run(s) {[os.path.basename(d) for d in removed]}")
+    return removed
+
+
 def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir: str, dry_run: bool = False,
              max_retries: int = 0, poll: float = 10.0, print_fn=print, lock_dir: Optional[str] = None,
              staged: bool = True) -> Dict[str, str]:
@@ -481,6 +515,9 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
             print_fn(f"[todo]  {j}  stage={job.stage} gpus={job.gpus} units={job.units}\n        {cmd}")
         return status
 
+    for j, s_ in status.items():   # re-runs finished earlier (e.g. by another run_plan): old results go now
+        if s_ == "done":
+            drop_stale_archives(jobs[j], print_fn)
     ledger = GpuLedger(lock_dir or default_lock_dir())
     last_beat = 0.0
 
@@ -526,6 +563,7 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
             if rc == 0 and r.job.is_done():
                 status[j] = "done"
                 print_fn(f"[ok]    {j} ({mins:.1f} min)")
+                drop_stale_archives(r.job, print_fn)
             elif tries[j] <= max_retries:
                 status[j] = "pending"
                 print_fn(f"[retry] {j} exited {rc} ({mins:.1f} min), log {log_dir}/{j.replace('/', '__')}.log")
@@ -537,6 +575,7 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
             if status[j] == "pending" and jobs[j].kind != "collect" and jobs[j].is_done():
                 status[j] = "done"
                 print_fn(f"[done]  {j} (finished by another run_plan)")
+                drop_stale_archives(jobs[j], print_fn)
         # propagate failures
         changed = True
         while changed:
@@ -561,6 +600,7 @@ def schedule(jobs: Dict[str, Job], gpus: List[int], slots_per_gpu: int, log_dir:
                 if job.kind != "collect" and job.is_done():
                     status[j] = "done"
                     print_fn(f"[done]  {j} (finished by another run_plan)")
+                    drop_stale_archives(job, print_fn)
                     continue
                 if running_elsewhere(job):
                     if j not in waiting_note:

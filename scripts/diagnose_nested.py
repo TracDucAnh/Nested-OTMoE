@@ -8,7 +8,8 @@
 Figures (PNG + PDF, project style) in <out_dir>/figures/:
   macro_anchor_weights        w_x(t): target languages x anchor languages, significant anchors S(t) ringed
   macro_language_distance     normalized routing-Wasserstein dissimilarity D, hierarchical-cluster order
-  macro_competence            routing entropy H (eligibility threshold eta), log-PPL, competence s
+  macro_competence            eligibility signal with its threshold eta (log-PPL for anchor_rule competence, routing
+                              entropy H for the v1 rule entropy), the other signal, competence s
   macro_anchor_usage          |S(t)| per target and how often each language serves as an anchor
   micro_ot_per_language       token-level routing OT to the anchor mixture, adapter off vs on, per target language
   micro_ot_per_layer          the same per MoE layer of the band M
@@ -52,6 +53,8 @@ def iso(code: str) -> str:
 def macro_figures(mix: Mixture, fig_dir: str):
     plt = setup_style()
     langs = mix.languages
+    rule = (mix.config or {}).get("anchor_rule", "entropy")
+    unit = (mix.config or {}).get("ppl_unit", "")
     elig = [l for l, e in zip(langs, mix.eligible) if e]
     targets = [t for t in langs if mix.weights.get(t)]
     # 1. anchor weights
@@ -63,7 +66,8 @@ def macro_figures(mix: Mixture, fig_dir: str):
         for x in mix.significant.get(t, []):
             if x in elig:
                 ax.scatter(elig.index(x), i, s=60, facecolors="none", edgecolors="#ffffff", linewidths=1.8)
-    ax.set_xlabel("anchor language $x$ (eligible: $H_x \\leq \\eta$)")
+    ax.set_xlabel("anchor language $x$ (eligible: " + ("log-PPL$_x \\leq \\eta$, more competent than $t$)"
+                  if rule == "competence" else "$H_x \\leq \\eta$)"))
     ax.set_ylabel("target language $t$")
     ax.set_title("Anchor mixtures (ringed = significant set $S(t)$)")
     save(fig, os.path.join(fig_dir, "macro_anchor_weights"))
@@ -86,22 +90,30 @@ def macro_figures(mix: Mixture, fig_dir: str):
     ax.set_title("Language distance in routing space (Stage 1)")
     save(fig, os.path.join(fig_dir, "macro_language_distance"))
 
-    # 3. competence: entropy (eligible / not), log-PPL, competence
-    idx = np.argsort(mix.entropy)
+    # 3. competence: eligibility signal (eligible / not, threshold eta), the other signal, competence
+    ppl_label = "log-PPL (nats / English token)" if unit == "parallel" else f"log-PPL ({unit or 'token'})"
+    sig, other = (np.array(mix.log_ppl), np.array(mix.entropy)) if rule == "competence" else \
+        (np.array(mix.entropy), np.array(mix.log_ppl))
+    sig_label, other_label = (ppl_label, "routing entropy $H$") if rule == "competence" else \
+        ("routing entropy $H$", ppl_label)
+    idx = np.argsort(sig)
     x = np.arange(len(langs))
     fig, axes = plt.subplots(3, 1, figsize=(max(10, 0.38 * len(langs)), 11), sharex=True)
-    H = np.array(mix.entropy)[idx]
+    H = sig[idx]
     eligible = np.array(mix.eligible)[idx]
     axes[0].bar(x[eligible], H[eligible], label="eligible anchor", **bar_kw(SLOTS[0]))
     axes[0].bar(x[~eligible], H[~eligible], label="not eligible", **bar_kw(NEUTRAL_LIGHT))
     axes[0].axhline(mix.eta, color=TEXT_2, ls="--", lw=1.5)
     axes[0].text(-0.45, mix.eta, f"$\\eta$ = {mix.eta:.3f}", va="bottom", ha="left", color=TEXT_2, fontsize=14,
                  bbox={"facecolor": "#ffffff", "edgecolor": "none", "pad": 1.5})
-    axes[0].set_ylabel("routing entropy $H$")
-    axes[0].set_ylim(min(H) * 0.98, max(H) * 1.01)
-    axes[0].legend(loc="upper right", ncol=2)
-    axes[1].bar(x, np.array(mix.log_ppl)[idx], **bar_kw(NEUTRAL_DARK))
-    axes[1].set_ylabel("log-PPL")
+    axes[0].set_ylabel(sig_label)
+    if rule != "competence":
+        axes[0].set_ylim(min(H) * 0.98, max(H) * 1.01)
+    axes[0].legend(loc="upper left" if rule == "competence" else "upper right", ncol=2)
+    axes[1].bar(x, other[idx], **bar_kw(NEUTRAL_DARK))
+    axes[1].set_ylabel(other_label)
+    if rule == "competence":
+        axes[1].set_ylim(min(other) * 0.98, max(other) * 1.01)
     axes[2].bar(x, np.array(mix.competence)[idx], **bar_kw(SLOTS[0]))
     axes[2].set_ylabel("competence $s$")
     axes[2].set_xticks(x)

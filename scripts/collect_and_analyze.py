@@ -48,6 +48,7 @@ REFERENCES = ("none", "cpt")
 ABLATIONS = ("nested_otmoe_en",)
 NI_MARGIN = 0.5      # non-inferiority margin (points) of go/no-go criterion 2, fixed before seeing results
 INFERENCE = ("router_steering", "incline")   # no representation stage (they act at inference on a fine-tuned model)
+from otmoe.config import REPRESENT_PROTOCOL  # noqa: E402
 from otmoe.viz import ARM_LABEL, ARM_ORDER  # noqa: E402
 # dataset -> (category, primary metric)
 XTREME = {"xnli": ("classification", "accuracy"), "pawsx": ("classification", "accuracy"),
@@ -96,9 +97,13 @@ def collect(run_dir):
             rows.append({"arm": arm, "seed": seed, "stage": stage, "dataset": ds, "lang": lang, "metric": metric,
                          "value": float(value)})
 
+    outdated = []
     for path in results(f"{run_dir}/represent/*/s*/results.json"):
         arm, s, r = path.split(os.sep)[-3], seed_of(path), load_json(path)
-        for ds, per in r.get("retrieval", {}).items():
+        current = r.get("retrieval_protocol", "v1-mean-rawcos") == REPRESENT_PROTOCOL
+        if not current:   # retrieval + geometry + embeddings of another measurement: not comparable (routing is)
+            outdated.append(f"{arm}/s{s}")
+        for ds, per in (r.get("retrieval", {}) if current else {}).items():
             for lang, v in per.items():
                 add(arm, s, "represent", ds, lang, "accuracy", v["mean"])
                 units[(arm, s, ds, lang)] = os.path.join(os.path.dirname(path), f"units.{ds}.{lang}.jsonl")
@@ -108,11 +113,14 @@ def collect(run_dir):
             add(arm, s, "represent", "routing_hjs", lang, "hjs", v["mean"])
             for li, x in v.get("per_layer", {}).items():
                 add(arm, s, "represent_route_layer", "routing_hjs", lang, f"layer{li}", x)
-        if "geometry" in r:
+        if "geometry" in r and current:
             extras["geometry"][arm].append(r["geometry"])
         npz = os.path.join(os.path.dirname(path), "viz_embeddings.npz")
-        if os.path.exists(npz) and arm not in extras["viz"]:
+        if current and os.path.exists(npz) and arm not in extras["viz"]:
             extras["viz"][arm] = npz
+    if outdated:
+        print(f"[collect] WARNING: retrieval of {outdated} was measured under another protocol than "
+              f"{REPRESENT_PROTOCOL}; ignored (re-run them: run_plan.py --archive_stale)")
     for path in results(f"{run_dir}/zeroshot/*/s*/results.json"):
         arm, s, r = path.split(os.sep)[-3], seed_of(path), load_json(path)
         for b, per in r.get("benchmarks", {}).items():

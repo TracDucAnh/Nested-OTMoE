@@ -143,34 +143,47 @@ def load_nway_records(data_dir: str, sources: Sequence[str], languages: Sequence
 
 
 def load_probe_texts(data_dir: str, source: str, languages: Sequence[str], n_per_lang: int,
-                     seed: int = 42) -> Dict[str, List[str]]:
+                     seed: int = 42, reference: Optional[str] = None):
     """Unlabeled sentences per language for Stage-0 probing. Taken from the SAME parallel records for every
-    language (FLORES covers all), so routing signatures / perplexities are compared on equal content."""
+    language (FLORES covers all), so routing signatures / perplexities are compared on equal content.
+    reference: see probe_texts_from_records."""
     langs = [canonical_lang(l) for l in languages]
-    records = [_record_texts(r, set(langs)) for r in _load_records(source_paths(data_dir, [source])[0])
+    keep = set(langs) | ({canonical_lang(reference)} if reference else set())
+    records = [_record_texts(r, keep) for r in _load_records(source_paths(data_dir, [source])[0])
                if isinstance(r, dict)]
-    return probe_texts_from_records(records, langs, n_per_lang, seed, source)
+    return probe_texts_from_records(records, langs, n_per_lang, seed, source, reference)
 
 
 def probe_texts_from_records(records: Sequence[Dict[str, str]], languages: Sequence[str], n_per_lang: int,
-                             seed: int = 42, source: str = "records") -> Dict[str, List[str]]:
+                             seed: int = 42, source: str = "records", reference: Optional[str] = None):
     """Same selection as load_probe_texts, over given N-way records (clean protocol: the shared alignment set,
     so Nested-OTMoE reads no sentence outside the set every arm is trained on). Records covering every language
-    (the FLORES part of the set) are preferred, so all languages are probed on the same content."""
+    (the FLORES part of the set) are preferred, so all languages are probed on the same content.
+    reference (e.g. eng_Latn): also return, for every probe sentence, the reference-language sentence of the same
+    record -> (texts, refs) with refs[l][i] parallel to texts[l][i] (only records holding the reference are used;
+    the parallel-normalized perplexity of Stage 0 divides by the reference length)."""
     langs = [canonical_lang(l) for l in languages]
-    records = [{l: r[l] for l in langs if l in r} for r in records]
+    ref = canonical_lang(reference) if reference else None
+    records = [{l: r[l] for l in set(langs) | ({ref} if ref else set()) if l in r} for r in records]
+    if ref:
+        records = [r for r in records if ref in r]
     full = [r for r in records if all(l in r for l in langs)]
     pool = full if len(full) >= n_per_lang else records
     order = list(range(len(pool)))
     random.Random(seed).shuffle(order)
     out = {l: [] for l in langs}
+    refs = {l: [] for l in langs}
     for i in order:
         for l in langs:
             if len(out[l]) < n_per_lang and l in pool[i]:
                 out[l].append(pool[i][l])
+                if ref:
+                    refs[l].append(pool[i][ref])
         if all(len(v) >= n_per_lang for v in out.values()):
             break
     missing = [l for l, v in out.items() if not v]
     if missing:
         raise ValueError(f"no probe sentence for {missing} in {source}")
+    if ref:
+        return out, refs
     return out

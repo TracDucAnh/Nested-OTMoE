@@ -16,6 +16,7 @@ ot_layers: null              # middle band M for OT; null = the LoRA band
 align_data_dir: data/processed_alignment
 probe_source: flores
 probe_samples: 200
+anchor_rule: entropy         # legacy pipeline: v1 rule kept as it was (the clean protocol uses `competence`)
 ppl_unit: token
 expert_repr: router          # mu_e = router rows ("centroid": routing-weighted mean hidden state)
 alpha: 1.0

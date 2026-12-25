@@ -158,6 +158,22 @@ def push_to_hub(ckpt_dir: str, output_dir: str, repo_id: str, private: bool, tok
             api.upload_file(path_or_fileobj=path, path_in_repo=extra, repo_id=repo_id)
 
 
+def clear_hub_repo(repo_id: str, token: Optional[str]) -> int:
+    """A FRESH run (nothing to resume) replaces whatever an earlier run pushed to its repo: delete every file in one
+    commit (the old version stays in the repo history), so no file of the old run survives next to the new ones.
+    Returns the number of files removed (0 when the repo does not exist or is empty)."""
+    from huggingface_hub import CommitOperationDelete, HfApi
+
+    api = HfApi(token=token)
+    if not api.repo_exists(repo_id):
+        return 0
+    files = [f for f in api.list_repo_files(repo_id) if f != ".gitattributes"]
+    if files:
+        api.create_commit(repo_id, [CommitOperationDelete(path_in_repo=f) for f in files],
+                          commit_message="fresh run: files of the previous run removed (kept in history)")
+    return len(files)
+
+
 # ------------------------------------------------------------------------------------- diagnostics
 def plot_log(jsonl_path: str, out_png: str, window: int = 50) -> None:
     """One panel per logged scalar, raw (faint) + moving average (bold), task and align steps separately."""
@@ -336,6 +352,13 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
 
     torch.manual_seed(args.seed + 7919 * info.rank + global_step)  # different LoRA dropout per rank
     hf_token = load_hf_token(args.env_file, args.hf_token) if args.push_to_hub else None
+    if args.push_to_hub and args.hub_model_id and resume_dir is None and info.is_main:
+        try:
+            n = clear_hub_repo(args.hub_model_id, hf_token)
+            if n:
+                logger.info(f"fresh run: removed {n} file(s) of an earlier run from {args.hub_model_id}")
+        except Exception as e:  # never kill a run because of the Hub
+            logger.error(f"could not clear {args.hub_model_id} for the fresh run: {e}")
 
     def checkpoint(epoch, step_in_epoch):
         nonlocal prev_ckpt

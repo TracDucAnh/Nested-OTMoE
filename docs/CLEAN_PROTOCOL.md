@@ -120,8 +120,12 @@ cố định, và checkpoint được lưu mỗi ≈ nửa epoch để vẽ đ�
 
 Đổi ngân sách thì mọi arm phải train lại. `run_plan.py` so `config.yaml` của job align đã xong với cấu hình hiện
 tại (số epoch, LR, batch, micro-batch, độ dài, LB, tập align, seed). Job lệch và mọi job xây trên adapter của nó bị
-báo `[stale]`, và lệnh dừng lại. `--archive_stale` đổi tên chúng thành `<dir>.stale-<thời gian>` (không xoá) để
-chạy lại; `collect_and_analyze.py` bỏ qua các thư mục này.
+báo `[stale]`, và lệnh dừng lại. `--archive_stale` đổi tên chúng thành `<dir>.stale-<thời gian>` rồi chạy lại;
+`collect_and_analyze.py` bỏ qua các thư mục này. Khi job chạy lại **xong thành công**, bản `.stale-*` của nó bị
+xoá: chỉ kết quả mới ở lại (job mới hỏng thì bản cũ vẫn còn). Trên HF cũng vậy: run align mới xoá file cũ của repo
+adapter trước khi push, `collect` thay toàn bộ thư mục `<tag>/` của repo kết quả. Cùng cơ chế áp dụng cho một
+phiên bản phương pháp khác (`METHOD_KEYS`, ví dụ cách chọn anchor của Nested-OTMoE) và cho phép đo Stage 2 khác
+(`REPRESENT_PROTOCOL`).
 
 ### 3.3 Checkpoint khởi đầu trên Hugging Face
 
@@ -148,7 +152,7 @@ kiểm soát "chỉ cần thấy thêm văn bản đa ngữ".
 | `hidden_ot` | Dinh et al. (2026) | train | OT entropic (Sinkhorn, ε = 0.05, 50 vòng, plan không gradient) giữa token đích và token English ở hidden state layer giữa, chi phí 1 − cos; + MSE giữ biểu diễn English so với mô hình đông lạnh; + λ_LB·LB | **Đảo thứ tự stage**: bài gốc fine-tune trước rồi align sau; ở đây align trước rồi fine-tune, để khớp protocol chung |
 | `router_steering` | Bandarkar et al. (ICLR 2026), *Multilingual Routing in Mixture-of-Experts* | inference | Tìm expert đặc thù task (tần suất kích hoạt trên prompt task tiếng Anh trừ câu English tổng quát của tập chung); soft steering trên middle band | Không huấn luyện. Lưới {τ ∈ 0.1, 0.2} × {λ ∈ 0.5, 1.0} |
 | `incline` | Wang et al. (ACL 2025), *INCLINE* | inference | W_l theo bình phương tối thiểu trên hidden state token cuối của 500 cặp song song/ngôn ngữ (lấy từ tập chung); h ← h + α·W_l h ở token cuối, mọi layer | Không huấn luyện. Lưới α ∈ {0.1, 0.25, 0.5, 1.0}. Chỉ áp dụng cho task cấp câu (XNLI, PAWS-X) và zero-shot; với POS/NER/QA thì N/A |
-| **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB | Dùng tập chung, middle band mặc định |
+| **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB. **Chọn anchor v2** (`anchor_rule: competence`): competence = log-PPL của cùng nội dung FLORES tính theo nats trên mỗi token tiếng Anh (`ppl_unit: parallel`), không dùng entropy routing (α = 0); 25% ngôn ngữ kém nhất không được dạy; thầy phải giỏi hơn trò; tối đa 4 anchor | Dùng tập chung, middle band mặc định. Lý do đổi: §11 mục 14 |
 | `nested_otmoe_en` | ablation | train | Như trên nhưng anchor cố định = English | Tách riêng đóng góp của "nhiều anchor" |
 
 **Đã xem xét nhưng loại** (ghi trong phần Related Work):
@@ -169,7 +173,7 @@ thế nhỏ dành cho baseline, nên kết luận về phương pháp chính ch�
 
 | Phép đo | Dữ liệu | Cách tính |
 |---|---|---|
-| Retrieval | XTREME Tatoeba (36 ngôn ngữ, ≤1000 cặp) | Mean-pool hidden state, cosine NN giữa các cặp vàng, trung bình hai chiều x→en và en→x. Số chính = layer L//2 (cố định trước, giống nhau mọi arm); vẫn lưu đường cong theo mọi layer |
+| Retrieval | XTREME Tatoeba (36 ngôn ngữ, ≤1000 cặp) | **Protocol v2**: mean-pool hidden state trên các token không phải padding **trừ token đầu**, rồi **trừ vector trung bình theo từng ngôn ngữ và từng phía** (câu nguồn trừ trung bình các câu nguồn, câu English trừ trung bình các bản dịch English); cosine NN giữa các cặp vàng, trung bình hai chiều x→en và en→x. Số chính = layer L//2 (cố định trước, giống nhau mọi arm); vẫn lưu đường cong theo mọi layer, và số của v1 (mean-pool thô, cosine thô) dưới khoá `raw` để đối chiếu. Lý do: §11 mục 13 |
 | Retrieval | BUCC-2018 (de, fr, ru, zh) | Bản HF chỉ có cặp vàng ⇒ retrieval giữa các cặp vàng như Tatoeba, **không phải** F1 khai phá có nhiễu của bài gốc (ghi rõ trong bài) |
 | Routing divergence | Cặp Tatoeba | Phân phối routing softmax trung bình theo token; JS chuẩn hoá theo entropy (Bandarkar et al., Eq. 6–8), trung bình theo cặp, theo từng layer MoE |
 
@@ -369,6 +373,53 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
    hidden state (CPT, SARA, Router-Align, CIF của AFP, LM và NLL dò anchor của Nested-OTMoE) đi qua
    `get_lm_head`, hàm này áp dụng phép chia đó. Nhờ vậy loss bằng đúng causal-LM loss của mô hình (có test).
    Các run Granite trước bản sửa này dùng logit sắc gấp 6 lần và không so sánh được.
+13. **Phép đo retrieval của Stage 2 (protocol v2, 25/12/2026)**. Bản v1 (mean-pool mọi token, cosine thô) bị suy
+   biến. Từ block 4 trở đi, vị trí đầu câu mang một massive activation (Sun et al., 2024; attention sink của
+   Xiao et al., 2024). Trên Granite-3.1-3B gốc, hidden state của token đầu có chuẩn ≈ 3.992, các token khác ≈ 5,3.
+   Vì vậy 5 chiều chiếm 99,6% năng lượng của vector mean-pool, và hai câu ngẫu nhiên có cosine 0,9998. Truy hồi khi
+   đó chỉ xếp hạng nhiễu và bị vài câu "hub" chi phối: Tatoeba L16 của mô hình gốc chỉ 8,1, x→en 12,9 so với
+   en→x 3,9. Bỏ token đầu loại được outlier; trừ trung bình theo ngôn ngữ loại nốt hướng chung còn lại
+   (Libovický et al., 2020). Kết quả: 46,2 ở L16, x→en và en→x cân bằng, de 97,8 / zh 87,7 / ka 1,7.
+   Chẩn đoán: `modal_runs/diag_represent.py`; bản v1 tái hiện được số của server, lệch ≤ 4,2 điểm do bf16 và
+   cách chia batch.
+   - Tầng chính L//2 giữ nguyên như đã cố định trước; với v2, đỉnh của mô hình gốc ở L19 (46,9), gần L16.
+   - Không ảnh hưởng: routing divergence (phân phối router chuẩn hoá theo từng token, không phụ thuộc độ lớn hidden
+     state); AFP huấn luyện ở tầng 1, nơi chưa có massive activation (bỏ token đầu ở L1–L3 không đổi kết quả).
+   - Kết quả represent đo theo v1 bị `run_plan.py` đánh dấu `[stale]` và chạy lại; `collect_and_analyze.py` bỏ
+     qua retrieval, hình học và embedding của chúng (routing vẫn dùng).
+14. **Nested-OTMoE: cách chọn anchor v2 (25/12/2026)**. Đây là thay đổi của phương pháp chính, ghi rõ trong bài.
+   Quy tắc v1 (được làm anchor nếu entropy routing H_x ≤ q75; competence = softmax(−H − log PPL theo token))
+   **đảo ngược** trên Granite-3.1-3B. Lý do:
+   - H_x là entropy của phân phối routing **gộp cả ngôn ngữ**. Ngôn ngữ được mô hình hoá tốt dùng rải nhiều
+     expert nên H cao nhất (en 3,633, fr, es, it, pt, de, nl, zh). Chữ viết bị tokenizer cắt thành byte dồn vào ít
+     expert nên H thấp.
+   - log PPL theo token thấp nhất ở chính các chữ viết bị cắt thành byte (my 0,94), vì token byte dễ đoán.
+   - Hệ quả trong run 3 epoch đầu tiên: 10 ngôn ngữ mạnh nhất, gồm tiếng Anh, không bao giờ được làm anchor. Mỗi
+     ngôn ngữ đích học từ khoảng 29 anchor yếu, trọng số gần đều (trọng số lớn nhất, trung vị, 0,09); afr lấy
+     anchor từ rus/bul/ind/hin.
+
+   Quy tắc v2:
+   - competence = tổng NLL của 200 câu dò chia cho số token dự đoán của **bản dịch tiếng Anh cùng bản ghi**. Mọi
+     ngôn ngữ mã hoá cùng một nội dung, nên đây là chi phí của nội dung đó tính theo nats trên mỗi token tiếng
+     Anh, so sánh được giữa các chữ viết và cách tách token (tinh thần của Mielke et al., 2019). Với tiếng Anh, nó
+     bằng log PPL thường.
+   - α = 0: bỏ entropy routing khỏi competence.
+   - Được làm anchor: log PPL ≤ q75, tức 25% kém nhất không dạy.
+   - A(t) chỉ gồm ngôn ngữ **giỏi hơn t**. Ngôn ngữ giỏi nhất (tiếng Anh) không có thầy, nên item tiếng Anh chỉ
+     học LM, giống bản `nested_otmoe_en`.
+   - Trọng số, τ(t) và S(t) giữ nguyên công thức.
+
+   Kiểm chứng trên Granite-3.1-3B gốc, chạy trên Modal (`modal_runs/diag_anchors.py`, 200 câu FLORES-200 dev):
+   - v1 tái hiện đúng 10 ngôn ngữ bị loại của server.
+   - v2 xếp hạng eng 2,59 < fr < pt < de < it < nl < es < zh < ja < id, …, kém nhất ka 9,64. Ví dụ anchor:
+     afr ← nld, deu, por, fra; jpn ← zho 0,59; fra ← eng; các ngôn ngữ yếu (hi, sw, yo, my, ka) ← eng, fra, por, deu.
+
+   Quy tắc v1 vẫn chạy được (`anchor_rule: entropy, ppl_unit: token, alpha: 1`) để làm ablation. Bản
+   `nested_otmoe_en` không dùng mixture nên không đổi. `run_plan.py` coi run `nested_otmoe` theo v1 là phiên
+   bản phương pháp khác (`METHOD_KEYS` trong `otmoe/config.py`): run đó và mọi job xây trên adapter của nó
+   (represent, diag, fine-tune, zero-shot) bị đánh dấu `[stale]` và chạy lại; trainer từ chối resume nó. Một
+   run align mới (không resume) xoá file cũ trong repo adapter trên HF trước khi push, nên kết quả mới ghi đè
+   hoàn toàn bản cũ; bản cũ vẫn còn trong lịch sử commit của repo.
 
 ## 12. Tài liệu tham khảo
 
@@ -376,6 +427,10 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 - Router-Align (Bandarkar et al., 2026): paper https://arxiv.org/abs/2610.01921 ; code https://github.com/lucasbandarkar/xl_moe_alignment (đọc ở commit 6ff4f66)
 - MidAlign code: https://github.com/dannigt/mid-align ; paper: https://aclanthology.org/2025.acl-long.778/
 - Wang & Isola, 2020. Alignment and uniformity on the hypersphere. ICML.
+- Sun et al., 2024. Massive Activations in Large Language Models. COLM.
+- Xiao et al., 2024. Efficient Streaming Language Models with Attention Sinks. ICLR.
+- Libovický et al., 2020. On the Language Neutrality of Pre-trained Multilingual Representations. Findings of EMNLP.
+- Mielke et al., 2019. What Kind of Language Is Hard to Language-Model? ACL.
 - Li et al., 2024. Align after Pre-train (AFP). NAACL. https://aclanthology.org/2024.naacl-long.445/ ; code https://github.com/chongli17/CrossLingualAlignment
 - Wang et al., 2025. INCLINE. ACL. https://aclanthology.org/2025.acl-long.270/
 - Liu & Niehues, 2025. MidAlign. ACL.

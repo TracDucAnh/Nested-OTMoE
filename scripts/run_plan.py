@@ -108,15 +108,19 @@ def main(argv=None):
         for j, why in sorted(stale.items(), key=lambda x: (all_jobs[x[0]].stage, x[0])):
             print(f"[stale] {j}: {why}")
         if not a.archive_stale:
-            sys.exit(f"{len(stale)} finished job(s) do not match the current alignment budget (listed above) and "
-                     "are not comparable with the arms trained now. Re-run with --archive_stale to move them to "
-                     "<dir>.stale-<time> and train them again (or --allow_stale to keep them, not recommended).")
+            sys.exit(f"{len(stale)} job(s) do not match the current alignment budget or measurement protocol (listed "
+                     "above) and are not comparable with the jobs run now. Re-run with --archive_stale to move them "
+                     "to <dir>.stale-<time> and run them again (or --allow_stale to keep them, not recommended).")
         if not a.dry_run:
             stamp = time.strftime("%Y%m%d-%H%M%S")
             for j in stale:
                 d = all_jobs[j].out_dir.rstrip("/")
                 os.rename(d, f"{d}.stale-{stamp}")
             print(f"[stale] {len(stale)} job dir(s) moved to *.stale-{stamp}; they will run again")
+        else:   # dry run: nothing is renamed, but show the plan as it will run (stale jobs pending)
+            for j in stale:
+                all_jobs[j].pretend_pending = True
+            print(f"[stale] dry run: {len(stale)} job dir(s) would be moved to *.stale-<time> and run again")
     jobs = exclude_jobs(select_jobs(all_jobs, a.only), a.exclude)
     if a.stages:
         want = {int(x) for x in a.stages.split(",")}

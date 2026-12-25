@@ -217,4 +217,24 @@ def test_stale_budget_detected_and_archived(tmp_path):
     r = run("--archive_stale", "--arms", "cpt", "--tasks", "xnli")
     assert r.returncode == 0, r.stderr
     assert os.path.exists(jobs["align/cpt/s42"].done_path)         # dry run: nothing renamed
-    assert "align/cpt/s42" not in [l.split()[1] for l in r.stdout.splitlines() if l.startswith("[todo]")]
+    todo = [l.split()[1] for l in r.stdout.splitlines() if l.startswith("[todo]")]
+    assert "align/cpt/s42" in todo and "ft/cpt/xnli/s42" in todo     # ...but listed as they will run again
+    assert "align/afp/s42" not in todo                                # current budget: kept
+
+
+def test_old_results_of_a_stale_job_are_deleted_once_it_finished_again(tmp_path):
+    """--archive_stale keeps the old run as <dir>.stale-<time> until the re-run is done; then only the new stays."""
+    from otmoe.pipeline import Job, drop_stale_archives
+
+    out = tmp_path / "represent" / "afp" / "s42"
+    old = tmp_path / "represent" / "afp" / "s42.stale-20261225-100000"
+    old.mkdir(parents=True)
+    (old / "results.json").write_text("{}")
+    other = tmp_path / "represent" / "afp" / "s420.stale-20261225-100000"   # another job's archive: untouched
+    other.mkdir()
+    job = Job("represent/afp/s42", "represent", str(out), [], lambda: ["true"])
+    assert drop_stale_archives(job) == [] and old.exists()          # re-run not finished: old results kept
+    out.mkdir()
+    (out / "DONE.json").write_text(json.dumps({"ok": True}))
+    assert drop_stale_archives(job) == [str(old)]
+    assert not old.exists() and out.exists() and other.exists()

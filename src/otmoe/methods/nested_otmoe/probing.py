@@ -3,7 +3,15 @@
 For every language x and middle-band layer l:
     routing signature   p_x^l = E_{u ~ D_x, k ~ u}[ g^l(h_{u,k}) ]            (token-level expectation)
     routing entropy     H_x   = 1/|M| sum_l H(p_x^l)
-    perplexity          log PPL_x  (next-token NLL per token, or per character with --ppl_unit char)
+    perplexity          log PPL_x  next-token NLL summed over the probe sentences, divided by
+                          token     : the number of predicted tokens of x (tokenizer-dependent: scripts that the
+                                      tokenizer splits into bytes get many easy tokens and look competent)
+                          char      : the number of characters of x
+                          parallel  : the number of predicted tokens of the PARALLEL reference sentences
+                                      (English translations of the same records). All languages encode the same
+                                      content, so this is the cost of that content in nats per English token,
+                                      comparable across scripts and tokenizations (cf. Mielke et al., 2019);
+                                      for English it equals the per-token log PPL.
 Expert-geometry cost (fixed per backbone):
     C^l_{e,e'} = 1 - cos(mu_e^l, mu_e'^l)
 with mu_e^l the router row of expert e ("router", default) or the routing-weighted mean of the hidden states
@@ -60,8 +68,12 @@ def entropy(p: np.ndarray, axis: int = -1) -> np.ndarray:
 @torch.no_grad()
 def probe_languages(model, decoder, lm_head, tokenizer, gates, layers: Sequence[int],
                     texts_by_lang: Dict[str, List[str]], device, batch_size: int = 16, max_length: int = 256,
-                    ppl_unit: str = "token", compute_centroids: bool = False, desc: str = "probe") -> ProbeResult:
-    """Run every language's probe sentences through the CURRENT model (LoRA included, eval mode)."""
+                    ppl_unit: str = "token", compute_centroids: bool = False, desc: str = "probe",
+                    refs_by_lang: Optional[Dict[str, List[str]]] = None) -> ProbeResult:
+    """Run every language's probe sentences through the CURRENT model (LoRA included, eval mode).
+    refs_by_lang[l][i]: the reference (English) sentence parallel to texts_by_lang[l][i] (ppl_unit="parallel")."""
+    if ppl_unit == "parallel" and refs_by_lang is None:
+        raise ValueError("ppl_unit='parallel' needs the parallel reference sentences (refs_by_lang)")
     was_training = model.training
     model.eval()
     prev_side = tokenizer.padding_side
@@ -100,11 +112,18 @@ def probe_languages(model, decoder, lm_head, tokenizer, gates, layers: Sequence[
                                                      reduction="sum"))
                 n_pred += int(targets.numel())
                 n_char += sum(len(t) for t in batch)
+            if ppl_unit == "parallel":   # predicted tokens of the reference sentences, tokenized the same way
+                refs = refs_by_lang[lang]
+                assert len(refs) == len(texts), f"{lang}: {len(refs)} reference sentences for {len(texts)} probes"
+                n_ref = 0
+                for s in range(0, len(refs), batch_size):
+                    lens = tokenizer(refs[s:s + batch_size], truncation=True, max_length=max_length)["input_ids"]
+                    n_ref += sum(max(len(x) - 1, 0) for x in lens)
             p = (sig_sum / max(n_tok, 1)).cpu().numpy()  # [|M|, E]
             p = p / p.sum(-1, keepdims=True)
             sigs.append(p)
             ents.append(float(entropy(p).mean()))
-            denom = n_char if ppl_unit == "char" else n_pred
+            denom = {"char": n_char, "parallel": n_ref if ppl_unit == "parallel" else 0}.get(ppl_unit, n_pred)
             lppls.append(nll_sum / max(denom, 1))
             ntoks.append(n_tok)
     finally:

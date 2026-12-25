@@ -46,7 +46,8 @@ def test_wasserstein_and_mixture():
 
     probe = ProbeResult(["a", "b", "c", "d"], [0, 1], sig, np.array([1.0, 1.1, 0.5, 2.0]), np.array([2.0, 2.0, 1.0, 3.0]),
                         np.ones(4))
-    mix = build_mixture(probe, D, MacroConfig(eta_quantile=0.75, delta=0.1, max_anchors=2))
+    # v1 rule (every target has anchors); the v2 competence rule: tests/test_anchor_rule.py
+    mix = build_mixture(probe, D, MacroConfig(eta_quantile=0.75, delta=0.1, max_anchors=2, anchor_rule="entropy"))
     assert mix.eligible == [True, True, True, False] and mix.flag("d")
     for t in mix.languages:
         w = mix.weights[t]

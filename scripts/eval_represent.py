@@ -4,9 +4,13 @@
     python scripts/eval_represent.py --model ibm-granite/granite-3.1-3b-a800m-base \
         --init_adapter <ns>/otmoe-granite3b-afp-s42 --out_dir runs/small/represent/afp/s42
 
-Writes results.json:
-    retrieval.{tatoeba,bucc}.<lang> = {x2en, en2x, mean (primary layer), per_layer_mean: [...]}
+Writes results.json (retrieval protocol v2: mean pooling without the first token + per-language centring, see
+otmoe.represent):
+    retrieval_protocol = otmoe.represent.PROTOCOL
+    retrieval.{tatoeba,bucc}.<lang> = {x2en, en2x, mean (primary layer), per_layer_mean: [...],
+                                       raw: {x2en, en2x, mean, per_layer_mean}}   (raw = protocol v1, reference only)
     routing_divergence.<lang> = {per_layer: {layer: D_HJS}, mean}  (Tatoeba pairs)
+    geometry = alignment / uniformity of the primary-layer v2 embeddings (centred per language)
 plus units.<dataset>.<lang>.jsonl (per-sentence correctness at the primary layer, for paired bootstrap).
 """
 
@@ -22,7 +26,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from otmoe.modeling import infer_moe_info, load_backbone, load_tokenizer  # noqa: E402
-from otmoe.represent import alignment_uniformity, encode, hjs, retrieval_units  # noqa: E402
+from otmoe.represent import PROTOCOL, alignment_uniformity, center, encode, hjs, retrieval_units  # noqa: E402
 from otmoe.utils.common import atomic_write_json, get_logger, set_seed  # noqa: E402
 from otmoe.xtreme.tasks import read_jsonl, split_path, test_languages  # noqa: E402
 
@@ -63,8 +67,8 @@ def main(argv=None):
     lm.eval()
     L = infer_moe_info(lm).num_layers
     primary = a.layer if a.layer is not None else L // 2
-    res = {"model": a.model, "init_adapter": a.init_adapter, "primary_layer": primary, "retrieval": {},
-           "routing_divergence": {}}
+    res = {"model": a.model, "init_adapter": a.init_adapter, "primary_layer": primary, "retrieval_protocol": PROTOCOL,
+           "retrieval": {}, "routing_divergence": {}}
 
     viz, geo_x, geo_en = {}, [], []
     for ds in a.datasets:
@@ -72,33 +76,41 @@ def main(argv=None):
         for lang in test_languages(a.data_dir, ds):
             rows = read_jsonl(split_path(a.data_dir, ds, "test", lang), a.max_pairs)
             route = ds == "tatoeba"
-            ex, rx = encode(lm, tok, [r["src"] for r in rows], device, a.batch_size, a.max_length, route)
-            ee, re_ = encode(lm, tok, [r["tgt"] for r in rows], device, a.batch_size, a.max_length, route)
-            per_layer = []
-            for l in range(ex.shape[0]):
-                u = retrieval_units(ex[l], ee[l])
-                per_layer.append(50.0 * (np.mean(u["x2en"]) + np.mean(u["en2x"])))
-                if l == primary:
-                    units = u
-            res["retrieval"][ds][lang] = {"x2en": 100.0 * float(np.mean(units["x2en"])),
-                                          "en2x": 100.0 * float(np.mean(units["en2x"])),
-                                          "mean": float(per_layer[primary]), "n": len(rows),
-                                          "per_layer_mean": [round(float(v), 2) for v in per_layer]}
+            px, rx = encode(lm, tok, [r["src"] for r in rows], device, a.batch_size, a.max_length, route)
+            pe, re_ = encode(lm, tok, [r["tgt"] for r in rows], device, a.batch_size, a.max_length, route)
+
+            def score(ex, ee, centered):
+                per_layer, units = [], None
+                for l in range(ex.shape[0]):
+                    u = retrieval_units(ex[l], ee[l], centered=centered)
+                    per_layer.append(50.0 * (np.mean(u["x2en"]) + np.mean(u["en2x"])))
+                    if l == primary:
+                        units = u
+                return {"x2en": 100.0 * float(np.mean(units["x2en"])), "en2x": 100.0 * float(np.mean(units["en2x"])),
+                        "mean": float(per_layer[primary]),
+                        "per_layer_mean": [round(float(v), 2) for v in per_layer]}, units
+
+            ex, ee = px["skip_first"], pe["skip_first"]            # protocol v2 (primary)
+            main_scores, units = score(ex, ee, centered=True)
+            raw_scores, _ = score(px["mean"], pe["mean"], centered=False)   # protocol v1, reference only
+            res["retrieval"][ds][lang] = {**main_scores, "n": len(rows), "raw": raw_scores}
             with open(os.path.join(a.out_dir, f"units.{ds}.{lang}.jsonl"), "w", encoding="utf-8") as f:
                 for x, y in zip(units["x2en"], units["en2x"]):
                     f.write(json.dumps({"correct": (x + y) / 2.0}) + "\n")
-            if ds == "tatoeba":
-                geo_x.append(ex[primary][:a.viz_n])
-                geo_en.append(ee[primary][:a.viz_n])
+            if ds == "tatoeba":   # v2 embeddings of the primary layer, centred per language and side
+                cx, ce = center(ex[primary]), center(ee[primary])
+                geo_x.append(cx[:a.viz_n])
+                geo_en.append(ce[:a.viz_n])
                 if lang in a.viz_langs:
-                    viz[f"{lang}__x"] = ex[primary][:a.viz_n].half().numpy()
-                    viz[f"{lang}__en"] = ee[primary][:a.viz_n].half().numpy()
+                    viz[f"{lang}__x"] = cx[:a.viz_n].half().numpy()
+                    viz[f"{lang}__en"] = ce[:a.viz_n].half().numpy()
             if route:
                 div = {int(l): float(np.mean(hjs(rx[l].numpy(), re_[l].numpy()))) for l in sorted(rx)}
                 res["routing_divergence"][lang] = {"per_layer": div, "mean": float(np.mean(list(div.values())))}
-            logger.info(f"{ds}[{lang}] retrieval {res['retrieval'][ds][lang]['mean']:.2f}"
+            logger.info(f"{ds}[{lang}] retrieval {res['retrieval'][ds][lang]['mean']:.2f} "
+                        f"(v1 raw {res['retrieval'][ds][lang]['raw']['mean']:.2f})"
                         + (f", routing D_HJS {res['routing_divergence'][lang]['mean']:.4f}" if route else ""))
-    if geo_x:   # Wang & Isola (2020) alignment / uniformity of the primary-layer sentence embeddings
+    if geo_x:   # Wang & Isola (2020) alignment / uniformity of the primary-layer v2 sentence embeddings
         res["geometry"] = alignment_uniformity(torch.cat(geo_x), torch.cat(geo_en), seed=a.seed)
         logger.info(f"geometry: {res['geometry']}")
     if viz:

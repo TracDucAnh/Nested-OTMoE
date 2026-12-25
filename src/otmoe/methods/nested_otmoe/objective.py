@@ -37,6 +37,7 @@ from otmoe.utils.common import file_signature, get_logger, parse_layers
 from otmoe.utils.dist import DistInfo, all_gather_objects, cached_build
 
 logger = get_logger(__name__)
+ENGLISH = "eng_Latn"   # reference language of the parallel-normalized perplexity (ppl_unit parallel)
 
 DEFAULT_LANGUAGES = [
     "eng_Latn", "zho_Hans", "fra_Latn", "deu_Latn", "spa_Latn", "rus_Cyrl", "arb_Arab", "hin_Deva", "vie_Latn",
@@ -55,11 +56,14 @@ def add_discovery_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--probe_samples", type=int, default=200, help="probe sentences per language")
     g.add_argument("--probe_batch_size", type=int, default=16)
     g.add_argument("--probe_max_length", type=int, default=256)
-    g.add_argument("--ppl_unit", default="token", choices=["token", "char"],
-                   help="log PPL per token, or per character (less tokenizer-dependent across scripts)")
+    g.add_argument("--anchor_rule", default="competence", choices=["competence", "entropy"],
+                   help="who may teach whom (macro.py): competence = least competent quarter never teaches and a "
+                        "teacher is more competent than its target (v2); entropy = low routing entropy (v1)")
+    g.add_argument("--ppl_unit", default="parallel", choices=["parallel", "token", "char"],
+                   help="log PPL per English token of the parallel content (parallel), per token, or per character")
     g.add_argument("--expert_repr", default="router", choices=["router", "centroid"],
                    help="mu_e for C^l: router weight rows, or routing-weighted mean hidden state of expert e")
-    g.add_argument("--alpha", type=float, default=1.0)
+    g.add_argument("--alpha", type=float, default=0.0, help="weight of routing entropy in the competence score")
     g.add_argument("--beta", type=float, default=1.0)
     g.add_argument("--eta_quantile", type=float, default=0.75)
     g.add_argument("--tau0", type=float, default=1.0)
@@ -105,7 +109,7 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
 def macro_config(args) -> MacroConfig:
     return MacroConfig(alpha=args.alpha, beta=args.beta, eta_quantile=args.eta_quantile, tau0=args.tau0,
                        delta=args.delta, max_anchors=args.max_anchors, eps=args.macro_eps, n_iters=args.macro_iters,
-                       debias=args.debias)
+                       debias=args.debias, anchor_rule=getattr(args, "anchor_rule", "entropy"))
 
 
 def discover_mixture(model, decoder, lm_head, tokenizer, gates, ot_layers: Sequence[int], languages: Sequence[str],
@@ -113,13 +117,16 @@ def discover_mixture(model, decoder, lm_head, tokenizer, gates, ot_layers: Seque
                      records: Optional[Sequence[Dict[str, str]]] = None):
     """Stage 0 (sharded over ranks) + Stage 1. Returns (probe, cost, mixture), identical on every rank.
     `records` (clean protocol: the shared alignment set) replaces the probe source on disk."""
-    texts = probe_texts_from_records(records, languages, n_probe, args.seed) if records is not None else \
-        load_probe_texts(args.align_data_dir, args.probe_source, languages, n_probe, args.seed)
+    ref = ENGLISH if args.ppl_unit == "parallel" else None   # parallel unit: English sentence of each record
+    got = probe_texts_from_records(records, languages, n_probe, args.seed, reference=ref) if records is not None \
+        else load_probe_texts(args.align_data_dir, args.probe_source, languages, n_probe, args.seed, reference=ref)
+    texts, refs = got if ref else (got, None)
     mine = {l: texts[l] for i, l in enumerate(texts) if i % info.world_size == info.rank}
     centroids = cost is None and args.expert_repr == "centroid"
     part = probe_languages(model, decoder, lm_head, tokenizer, gates, ot_layers, mine, info.device,
                            args.probe_batch_size, args.probe_max_length, args.ppl_unit, centroids,
-                           desc=f"stage0 probe [rank {info.rank}]") if mine else None
+                           desc=f"stage0 probe [rank {info.rank}]",
+                           refs_by_lang={l: refs[l] for l in mine} if refs else None) if mine else None
     probe = ProbeResult.merge(all_gather_objects(part, info)).reorder(list(texts))
     if cost is None:
         cost = expert_cost(gates, ot_layers, args.expert_repr, probe)

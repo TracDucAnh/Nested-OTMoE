@@ -1,0 +1,234 @@
+% Nested-OTMoE -- project proposal (the one-page "brain" of the paper).
+% Describes the method exactly as implemented in src/otmoe/methods/nested_otmoe/ and the clean protocol
+% (configs/protocol/align.yaml, docs/CLEAN_PROTOCOL.md). Update this file whenever the method changes.
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=1.8cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=*}
+
+\newcommand{\Lang}{\mathcal{L}}
+\newcommand{\M}{\mathcal{M}}
+\newcommand{\E}{\mathcal{E}}
+\newcommand{\PPL}{\mathrm{logPPL}}
+\newcommand{\sg}{\operatorname{sg}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator{\IQR}{IQR}
+
+\title{\textbf{Nested-OTMoE}: Multi-Anchor Cross-Lingual Alignment of MoE LLMs\\
+via Nested Optimal Transport over Routing}
+\author{Project proposal}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2.5em}
+
+\begin{abstract}
+\noindent
+Multilingual MoE LLMs route the same content to different experts depending on the language, and the
+languages they model poorly drift furthest from the routes of the languages they model well. Existing alignment
+methods pull every language toward \emph{English}, in hidden space or in routing space. We propose
+\textbf{Nested-OTMoE}, which aligns the \emph{token-level routing} of each target language to a \emph{mixture of
+anchor languages} picked per target. A \emph{macro} optimal-transport (OT) level compares languages by the
+Wasserstein distance between their routing distributions under the geometry of the experts. It then keeps as
+teachers only languages that model the same content better than the target, and weights them by competence and
+routing proximity. A \emph{micro} OT level matches the target sentence's tokens to the tokens of each anchor
+translation in an $N$-way parallel record and minimizes the expected expert-geometry cost of their routing
+decisions. Alignment is task-free and runs before English fine-tuning. It is evaluated under one shared budget
+against prior work on XTREME and zero-shot LLM benchmarks.
+\end{abstract}
+
+%=====================================================================================================
+\section{Setting and notation}
+A backbone MoE with layers $1..L$ has a router at each MoE layer $l$: $g^l(h)=\operatorname{softmax}(R^l h)\in
+\Delta^{E}$ over $E$ experts, with router rows $r^l_e$. OT acts on the middle band
+$\M=[\lfloor L/3\rfloor,\lfloor 2L/3\rfloor)$. The alignment data are $N$-way parallel records
+(FLORES+NTREX+TED, 40 languages $\Lang$ incl.\ English). An item is a pair (record, target language $t$).
+\textbf{Expert geometry} (fixed per backbone):
+\[
+  C^l_{ee'} \;=\; 1-\cos\!\big(r^l_e,\,r^l_{e'}\big), \qquad e,e'\in\{1..E\}.
+\]
+Training updates LoRA on attention and experts in every layer. \emph{The router itself is never trained}, so
+routing changes only through the hidden states that reach it.
+
+%=====================================================================================================
+\section{Method}
+
+\paragraph{Stage 0 -- probing (base model, no gradient).}
+For each language $x$, take $n=200$ probe sentences $U_x$ from the shared set. Each is paired with its English
+translation $\mathrm{en}(u)$.
+\begin{align*}
+  p^l_x &= \tfrac{1}{|U_x|_{\mathrm{tok}}}\textstyle\sum_{u\in U_x}\sum_{k} g^l(h^l_{u,k})
+          && \text{(routing signature, } l\in\M)\\
+  \PPL_x &= \dfrac{\sum_{u\in U_x}\sum_k -\log p_\theta(u_k\mid u_{<k})}
+                 {\sum_{u\in U_x}\big(|\mathrm{en}(u)|_{\mathrm{tok}}-1\big)}
+          && \text{(nats per \emph{English} token of the same content)}
+\end{align*}
+The parallel denominator makes $\PPL$ comparable across scripts. Per-token perplexity is not, because it
+rewards byte-split scripts.
+
+\paragraph{Stage 1 -- macro OT: who teaches whom.}
+\begin{align*}
+  W^l(a,b) &= \big\langle C^l,\pi^\star\big\rangle,\quad
+     \pi^\star=\argmin_{\pi\in\Pi(p^l_a,p^l_b)} \langle C^l,\pi\rangle-\varepsilon_{\mathrm{mac}}H(\pi)
+     && (\varepsilon_{\mathrm{mac}}{=}0.05,\ 200\text{ Sinkhorn it.})\\
+  D(a,b) &= \tfrac{1}{|\M|}\textstyle\sum_{l\in\M} W^l(a,b)\,\big/\,\operatorname{mean}_{a'\neq b'}W^l(a',b')
+     && \text{(layer-normalized dissimilarity)}\\
+  s_x &= \operatorname{softmax}_x\!\big(-\beta\,\PPL_x\big)
+     && \text{(competence, } \beta{=}1)\\
+  \mathrm{elig}(x) &= \mathbf{1}\big[\PPL_x\le Q_{0.75}(\{\PPL_y\}_y)\big]
+     && \text{(least competent 25\% never teach)}\\
+  A(t) &= \{x\neq t:\ \mathrm{elig}(x),\ \PPL_x<\PPL_t\}
+     && \text{(a teacher is more competent than } t)\\
+  w_x(t) &= \frac{s_x\,\exp(-D(x,t)/\tau(t))}{\sum_{y\in A(t)} s_y\,\exp(-D(y,t)/\tau(t))},\quad
+     \tau(t)=\tau_0\IQR_{x\in A(t)}D(x,t)
+\end{align*}
+with $\tau_0=1$.
+$S(t)\subseteq A(t)$ holds the top-weighted anchors until $\sum_{S(t)}w\ge 1-\delta$ or $|S(t)|=4$
+($\delta=0.1$). In a record, the weights are renormalized over the anchors the record contains:
+$\tilde w_x(t)$. All of this is computed once on the base model and held constant during training. The most
+competent language (English) has $A(t)=\emptyset$ and keeps only the LM and load-balancing terms.
+\emph{Ablation} \texttt{nested\_otmoe\_en}: $S(t)=\{\mathrm{en}\}$, $\tilde w=1$.
+
+\paragraph{Stage 2 -- micro OT: token-level routing alignment.}
+For an item with target sentence $y^t$ ($n$ tokens) and anchor translation $y^x$, $x\in S(t)$ ($m$ tokens):
+$q^l_i=g^l(h^l_i)$ comes from the model being trained, and $\bar q^l_j$ from a forward pass of the anchor with
+no gradient and no dropout (a detached teacher).
+\begin{align*}
+  \kappa^{l,x}_{ij} &= {q^l_i}^{\!\top} C^l\,\bar q^l_j
+     && \text{(expected expert distance of two routing decisions)}\\
+  \gamma^{l,x} &= \argmin_{\gamma\in\Pi(\frac1n\mathbf 1_n,\frac1m\mathbf 1_m)}
+     \langle \sg(\kappa^{l,x}),\gamma\rangle-\varepsilon_{\mathrm{mic}}H(\gamma)
+     && (\varepsilon_{\mathrm{mic}}{=}0.1,\ 20\text{ it., no gradient})\\
+  \mathcal L_{\mathrm{OT}}(t) &= \textstyle\sum_{l\in\M}\sum_{x\in S(t)}\tilde w_x(t)\,
+     \big\langle \gamma^{l,x},\,\kappa^{l,x}\big\rangle
+\end{align*}
+\vspace{-1.2em}
+\paragraph{Objective.}
+\[
+  \mathcal L \;=\; \lambda_{\mathrm{LM}}\,\mathcal L_{\mathrm{LM}}(y^t)
+  \;+\;\lambda_{\mathrm{LB}}\,\mathcal L_{\mathrm{LB}}
+  \;+\;\lambda_{\mathrm{OT}}\;\operatorname{mean}_{\text{batch}}\mathcal L_{\mathrm{OT}}(t),
+  \qquad \lambda_{\mathrm{LM}}{=}1,\ \lambda_{\mathrm{LB}}{=}0.01\ (\text{all MoE layers}),\ \lambda_{\mathrm{OT}}{=}0.1 .
+\]
+Gradients flow only through the target routing $q^l_i$. The anchors, the plans $\gamma$, and the macro weights
+are constants.
+
+%=====================================================================================================
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize, >=Stealth,
+  box/.style={draw, rounded corners=2pt, inner sep=4pt, align=center},
+  stage/.style={draw, rounded corners=4pt, fill=gray!6, inner sep=6pt},
+  lang/.style={circle, draw, minimum size=6.5mm, inner sep=0pt, font=\scriptsize},
+  tok/.style={draw, minimum width=5mm, minimum height=4mm, inner sep=0pt, font=\scriptsize},
+]
+% ---------------- Stage 0
+\node[box] (rec) {$N$-way record\\[1pt] en $\cdot$ fr $\cdot$ de $\cdot$ zh $\cdot$ sw $\cdot$\,\dots};
+\node[box, below=5mm of rec] (sig) {routing signature $p^l_x$\\[-1pt]
+  \begin{tikzpicture}[scale=.18]
+    \foreach \h [count=\i] in {2,5,1,3,6,2,1,4} \fill[gray!60] (\i,0) rectangle ++(.75,\h*.5);
+  \end{tikzpicture}};
+\node[box, below=3mm of sig] (ppl) {$\PPL_x$ (per English token)};
+\draw[->] (rec) -- (sig);
+\begin{scope}[on background layer]
+  \node[stage, fit=(rec)(sig)(ppl), label={[font=\small\bfseries]above:Stage 0: probe}] (s0) {};
+\end{scope}
+
+% ---------------- Stage 1 (language graph around target t)
+\begin{scope}[xshift=5.7cm, yshift=-1.3cm]
+  \node[lang, fill=black!75, text=white] (t) at (0,0) {$t$};
+  \node[lang, fill=blue!25]  (a1) at (-1.6, 1.0) {en};
+  \node[lang, fill=blue!25]  (a2) at ( 0.0, 1.55) {fr};
+  \node[lang, fill=blue!25]  (a3) at ( 1.6, 1.0) {de};
+  \node[lang, fill=blue!10]  (a4) at ( 1.7,-0.9) {pt};
+  \node[lang, draw=gray, text=gray, dashed] (n1) at (-1.6,-1.0) {yo};
+  \node[lang, draw=gray, text=gray, dashed] (n2) at ( 0.0,-1.55) {ka};
+  \draw[->, very thick, blue!70] (a2) -- node[right, font=\scriptsize, text=black]{$w$} (t);
+  \draw[->, thick, blue!60] (a1) -- (t);
+  \draw[->, thick, blue!60] (a3) -- (t);
+  \draw[->, blue!40] (a4) -- (t);
+  \draw[gray, dashed] (n1) -- (t);
+  \draw[gray, dashed] (n2) -- (t);
+  \node[font=\scriptsize, align=center] at (0,-2.35)
+     {dashed: not eligible\\ $A(t)$: eligible and $\PPL_x<\PPL_t$\\ $w_x(t)\propto s_x e^{-D(x,t)/\tau(t)}$, keep $S(t)$, $|S|\le4$};
+\end{scope}
+\begin{scope}[on background layer]
+  \node[stage, fit={(3.05,0.55) (8.35,-4.25)}, label={[font=\small\bfseries]above:Stage 1: macro OT}] (s1) {};
+\end{scope}
+
+% ---------------- Stage 2 (token plan between target and anchor)
+\begin{scope}[xshift=10.55cm, yshift=-0.4cm]
+  \foreach \i in {1,...,4} \node[tok, fill=black!12] (y\i) at (0,-\i*0.62) {$y^t_{\i}$};
+  \foreach \j in {1,...,5} \node[tok, fill=blue!15] (x\j) at (2.6,-\j*0.52+0.08) {$y^x_{\j}$};
+  \foreach \i/\j/\w in {1/1/1.2, 2/2/1.0, 2/3/0.5, 3/4/1.2, 4/5/0.9, 1/2/0.3}
+     \draw[orange!80!black, line width=\w pt] (y\i.east) -- (x\j.west);
+  \node[font=\scriptsize] at (0,-0.05) {target $q^l_i$};
+  \node[font=\scriptsize] at (2.6,0.05) {anchor $\bar q^l_j$ (sg)};
+  \node[font=\scriptsize, align=center] at (1.3,-3.35)
+     {$\kappa_{ij}=q_i^{\top}C^l\bar q_j$, plan $\gamma$ (Sinkhorn)\\
+      $\mathcal L_{\mathrm{OT}}=\sum_l\sum_{x\in S(t)}\tilde w_x\langle\gamma,\kappa\rangle$};
+\end{scope}
+\begin{scope}[on background layer]
+  \node[stage, fit={(9.6,0.55) (13.9,-4.25)}, label={[font=\small\bfseries]above:Stage 2: micro OT}] (s2) {};
+\end{scope}
+
+\draw[->, thick] (s0.east) -- node[above, font=\scriptsize]{$p,\PPL$} (s0.east -| s1.west);
+\draw[->, thick] (s1.east) -- node[above, font=\scriptsize]{$S(t),\tilde w$} (s2.west);
+\node[box, fill=gray!4, anchor=north] (loss) at ($(s0.west |- s1.south)!0.5!(s2.east |- s1.south) + (0,-0.35)$)
+   {$\mathcal L=\mathcal L_{\mathrm{LM}}+0.01\,\mathcal L_{\mathrm{LB}}+0.1\,\mathcal L_{\mathrm{OT}}$
+    \quad (LoRA on attention + experts; router frozen)};
+\draw[->] (s2.south) -- (s2.south |- loss.north);
+\node[font=\scriptsize, below=1.5mm of loss]
+   {expert geometry $C^l_{ee'}=1-\cos(r^l_e,r^l_{e'})$ is shared by both OT levels};
+\end{tikzpicture}
+\caption{Nested-OTMoE. Stage~0 probes the base model once. Stage~1 picks per-target anchor mixtures from the
+languages that are eligible and more competent than the target, using the routing-space Wasserstein
+dissimilarity $D$. Stage~2 aligns token-level routing to each anchor translation of the same record.}
+\label{fig:method}
+\end{figure}
+
+%=====================================================================================================
+\section{Experimental protocol}
+\begin{itemize}
+  \item \textbf{Pipeline.} Stage~1 align (task-free, one shared budget) $\to$ Stage~2 representation (Tatoeba
+        and BUCC retrieval, routing divergence) $\to$ Stage~3 XTREME (merge the align adapter, add a new LoRA and
+        a head, fine-tune on English, test zero-shot on every language) $\to$ Stage~4 zero-shot LLM benchmarks
+        (XCOPA, XStoryCloze, MMMLU, plus MMLU-en for English retention).
+  \item \textbf{Fair budget.} Every trained arm uses the same items in the same order: 3 epochs, batch 64,
+        LR $2\!\times\!10^{-4}$, LoRA $r{=}16$ on attention + experts in every layer, no router LoRA, dropout 0,
+        and the same $\lambda_{\mathrm{LB}}$. Arms differ \emph{only} in their objective. FLORES is used only
+        for alignment, so no FLORES-based benchmark is reported.
+  \item \textbf{Arms.} References: no-align, CPT. Trained prior work: AFP, SARA, Router-Align, Hidden-OT.
+        Inference-time prior work: Router Steering, INCLINE. Ours: \texttt{nested\_otmoe}. Ablation:
+        \texttt{nested\_otmoe\_en} (single English anchor).
+  \item \textbf{Retrieval measurement.} Hidden states are mean-pooled \emph{without the first token} (it carries a
+        massive activation) and centered per language before cosine nearest-neighbour search.
+  \item \textbf{Backbones and statistics.} 3B (Granite-3.1-3B-A800M) $\to$ 8B $\to$ 14--30B, with go/no-go
+        between steps. Seeds 42/43/44, paired bootstrap, mean $\pm$ std, 95\% CI. Languages are split
+        near/far by base-model routing divergence.
+\end{itemize}
+
+\section{Claims to test}
+\begin{enumerate}[label=\textbf{H\arabic*}]
+  \item Multi-anchor routing alignment improves zero-shot XTREME transfer over English-only alignment methods
+        (AFP, SARA, Router-Align, Hidden-OT) at equal budget, most of all on \emph{far} languages.
+  \item The gain comes from the anchor mixture and not just from routing OT:
+        \texttt{nested\_otmoe} $>$ \texttt{nested\_otmoe\_en}.
+  \item Alignment does not cost English ability (MMLU-en within the non-inferiority margin) and improves
+        retrieval before any fine-tuning (Stage~2).
+\end{enumerate}
+
+\paragraph{Design note (anchor rule).} An earlier rule used routing entropy as competence. On Granite-3B that
+rule is inverted: high-resource languages spread over many experts, so it excluded English, French, Spanish,
+German, Chinese and the other strong languages from teaching. The current rule uses only parallel log-PPL and
+requires the teacher to be more competent than its target. The old rule is kept as an ablation
+(\texttt{anchor\_rule: entropy}).
+
+\end{document}

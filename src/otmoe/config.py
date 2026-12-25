@@ -55,6 +55,10 @@ def parse_args_with_config(parser: argparse.ArgumentParser, argv: Optional[List[
     return args
 
 
+# Version of the Stage-2 retrieval measurement (otmoe.represent). Finished represent jobs written under another
+# version are re-run by scripts/run_plan.py (they are not comparable: v1 = plain mean pooling + raw cosine).
+REPRESENT_PROTOCOL = "v2-skipfirst-center"
+
 # The shared alignment budget. A run trained (or partly trained) with other values is not comparable, and must not
 # be resumed under the current values either: its LR schedule and micro-batches were those of the old budget.
 BUDGET_KEYS = ("num_train_epochs", "max_steps", "learning_rate", "warmup_ratio", "align_batch_size",
@@ -67,9 +71,24 @@ def _same(a, b) -> bool:
     return a == b
 
 
+# Settings that define WHAT a method trains (beyond the shared budget). A run of that method made under other values is
+# another method version: run_plan.py re-runs it (and everything built on its adapter) and the trainer refuses to
+# resume it. key -> value assumed when an older config.yaml lacks the key (None: compare only when present).
+METHOD_KEYS = {
+    "nested_otmoe": {"anchor_rule": "entropy", "ppl_unit": None, "alpha": None, "beta": None, "eta_quantile": None,
+                     "tau0": None, "delta": None, "max_anchors": None, "probe_samples": None},
+}
+
+
 def budget_diff(used: dict, wanted: dict) -> dict:
-    """{key: (used, wanted)} over BUDGET_KEYS present in both."""
-    return {k: (used[k], wanted[k]) for k in BUDGET_KEYS if k in used and k in wanted and not _same(used[k], wanted[k])}
+    """{key: (used, wanted)} over BUDGET_KEYS present in both, plus the METHOD_KEYS of the method."""
+    diff = {k: (used[k], wanted[k]) for k in BUDGET_KEYS if k in used and k in wanted and not _same(used[k], wanted[k])}
+    method = wanted.get("method") or used.get("method")
+    for k, missing in METHOD_KEYS.get(method, {}).items():
+        u = used.get(k, missing)
+        if u is not None and k in wanted and not _same(u, wanted[k]):
+            diff[k] = (u, wanted[k])
+    return diff
 
 
 def save_resolved_config(args: argparse.Namespace, path: str) -> None:
