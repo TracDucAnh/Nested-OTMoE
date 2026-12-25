@@ -2,25 +2,18 @@
 
     W^l(a, b)   = W^eps_{C^l}(p_a^l, p_b^l)                           (entropic Wasserstein, Sinkhorn distance)
     D(a, b)     = 1/|M| sum_l W^l(a, b) / mean_{a'!=b'} W^l(a', b')    (per-layer normalized, symmetric)
-    s_x         = softmax_x( -alpha * H_x - beta * log PPL_x )         (competence)
+    s_x         = softmax_x( -beta * log PPL_x )                       (competence, log PPL per English token)
+    elig(x)     = 1[log PPL_x <= eta],  eta = quantile_q({log PPL_x})   (the least competent 1-q never teach)
+    A(t)        = {x != t : elig(x), log PPL_x < log PPL_t}              (a teacher is more competent than t)
     tau(t)      = max(tau0 * IQR_{x in A(t)} D(x, t), tau_min)            (D has mean 1: tau_min is a fraction of it)
     w_x(t)      ∝ s_x * exp(-D(x, t) / tau(t)),  x in A(t)
     S(t)        = smallest subset of A(t) with sum w >= 1 - delta       (only these enter Step 2)
     flag(t)     = 1 - elig(t)                                           (target-side guard rail)
 
-Who may teach whom (`anchor_rule`):
-    competence (default, v2)
-        elig(x) = 1[log PPL_x <= eta],  eta = quantile_q({log PPL_x})   (the least competent 1-q never teach)
-        A(t)    = {x != t : elig(x), log PPL_x < log PPL_t}              (a teacher is more competent than t)
-        with log PPL in the `parallel` unit (probing.py) and alpha = 0 in the clean protocol. The most competent
-        language (English on every backbone so far) has no teacher: it keeps only the LM term.
-    entropy (v1, ablation)
-        elig(x) = 1[H_x <= eta],  eta = quantile_q({H_x});  A(t) = {x != t : elig(x)}
-        Measured on Granite-3.1-3B this rule is inverted: H_x is the entropy of the language-level routing
-        distribution, which is HIGHEST for the best-modelled languages (en 3.633, fr, es, it, pt, de, nl, zh: they
-        spread over many experts) and lowest for scripts the tokenizer splits into bytes (few experts). Together with
-        the per-token perplexity (lowest for byte-split scripts: my 0.94) it excluded all 10 strongest languages,
-        English included, from teaching.
+log PPL is in the `parallel` unit (probing.py): the same content in every language, so it is comparable across
+scripts and tokenizers. The most competent language (English on every backbone so far) has no teacher: it keeps
+only the LM term. Routing entropy H_x is still probed and reported, but it is not a competence signal: on
+Granite-3.1-3B it is HIGHEST for the best-modelled languages (they spread over many experts).
 """
 
 import json
@@ -36,9 +29,8 @@ from otmoe.methods.nested_otmoe.probing import ProbeResult
 
 @dataclass
 class MacroConfig:
-    alpha: float = 1.0           # weight of routing entropy in the competence score
     beta: float = 1.0            # weight of log-perplexity in the competence score
-    eta_quantile: float = 0.75   # eligibility threshold eta = this quantile of {log PPL_x} (or {H_x}, rule entropy)
+    eta_quantile: float = 0.75   # eligibility threshold eta = this quantile of {log PPL_x}
     tau0: float = 1.0            # temperature scale (multiplies the IQR of D(., t))
     tau_min: float = 0.1         # floor of tau(t): IQR is 0 with a single candidate and tiny for tight clusters
     delta: float = 0.1           # S(t) keeps 1 - delta of the mixture mass
@@ -46,7 +38,6 @@ class MacroConfig:
     eps: float = 0.05            # Sinkhorn regularization for W^l
     n_iters: int = 200
     debias: bool = False         # Sinkhorn divergence W(a,b) - (W(a,a) + W(b,b)) / 2
-    anchor_rule: str = "competence"   # "competence" (v2) or "entropy" (v1, ablation); see the module docstring
 
 
 def pairwise_wasserstein(signatures: np.ndarray, cost: torch.Tensor, eps: float, n_iters: int,
@@ -83,8 +74,8 @@ def normalized_dissimilarity(W: np.ndarray) -> np.ndarray:
     return D
 
 
-def competence(entropy: np.ndarray, log_ppl: np.ndarray, alpha: float, beta: float) -> np.ndarray:
-    z = -alpha * entropy - beta * log_ppl
+def competence(log_ppl: np.ndarray, beta: float) -> np.ndarray:
+    z = -beta * np.asarray(log_ppl, dtype=float)
     z = z - z.max()
     e = np.exp(z)
     return e / e.sum()
@@ -149,19 +140,12 @@ class Mixture:
 
 def build_mixture(probe: ProbeResult, D: np.ndarray, cfg: MacroConfig) -> Mixture:
     langs, H, P = probe.languages, probe.entropy, np.asarray(probe.log_ppl, dtype=float)
-    s = competence(H, P, cfg.alpha, cfg.beta)
-    if cfg.anchor_rule == "competence":
-        eta = float(np.quantile(P, cfg.eta_quantile))
-        elig = P <= eta
-    elif cfg.anchor_rule == "entropy":
-        eta = float(np.quantile(H, cfg.eta_quantile))
-        elig = H <= eta
-    else:
-        raise ValueError(f"unknown anchor_rule {cfg.anchor_rule!r} (competence | entropy)")
+    s = competence(P, cfg.beta)
+    eta = float(np.quantile(P, cfg.eta_quantile))
+    elig = P <= eta
     weights, significant, taus = {}, {}, {}
     for ti, t in enumerate(langs):
-        pool = [xi for xi in range(len(langs)) if xi != ti and elig[xi]
-                and (cfg.anchor_rule != "competence" or P[xi] < P[ti])]
+        pool = [xi for xi in range(len(langs)) if xi != ti and elig[xi] and P[xi] < P[ti]]
         if not pool:
             weights[t], significant[t], taus[t] = {}, [], 0.0
             continue

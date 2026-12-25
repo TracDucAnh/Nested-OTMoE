@@ -425,7 +425,7 @@ class RouterAlignObjective(SharedSetObjective):
 
 
 def build_align_objective(method: str):
-    if method in ("nested_otmoe", "nested_otmoe_en"):
+    if method == "nested_otmoe":
         from otmoe.methods.nested_otmoe import NestedOTMoEObjective
 
         obj = NestedOTMoEObjective()

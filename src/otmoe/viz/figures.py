@@ -29,7 +29,7 @@ def _grid(n: int, ncols: int):
 
 
 def _short(arm: str) -> str:
-    return {"nested_otmoe": "Nested", "nested_otmoe_en": "Nested-EN", "router_steering": "RouterSteer",
+    return {"nested_otmoe": "Nested", "router_steering": "RouterSteer",
             "hidden_ot": "Hidden-OT", "none": "No align"}.get(arm, arm_label(arm))
 
 

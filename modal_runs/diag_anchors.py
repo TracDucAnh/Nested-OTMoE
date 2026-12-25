@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Nested-OTMoE Stage 0/1 on the real backbone: the anchor mixture under the v2 rule (competence) and the v1 rule
-(entropy), with the project's own discover_mixture and the protocol config (configs/protocol/align.yaml).
+"""Nested-OTMoE Step 0/1 on the real backbone: the anchor mixture, with the project's own discover_mixture and the
+protocol config (configs/protocol/align.yaml).
 
 Probe sentences: FLORES-200 dev from Meta's public tarball (the HF copy is gated), the same 40 languages as the
 shared alignment set. The server draws its 200 probe records from the FLORES part of the shared set, so the
-records differ but the content type is the same; the v1 mixture must reproduce the server's v1 eligibility.
+records differ but the content type is the same.
 
     python modal_runs/diag_anchors.py --out_dir /vol/diag/anchors
 """
@@ -87,20 +87,15 @@ def main():
     band = [l for l in default_middle_band(L) if l in gates]
     os.makedirs(a.out_dir, exist_ok=True)
     res = {"model": a.model, "ot_layers": band, "n_records": len(records), "n_probe": a.n_probe}
-    for rule, extra in (("competence", []), ("entropy", ["--anchor_rule", "entropy", "--ppl_unit", "token",
-                                                         "--alpha", "1.0", "--tau_min", "0.0"])):
-        parser = argparse.ArgumentParser()
-        add_discovery_args(parser)
-        parser.add_argument("--seed", type=int, default=42)
-        args = parse_args_with_config(parser, ["--config", "configs/protocol/align.yaml", *extra],
-                                      ignore_unknown_keys=True)
-        print(f"\n=== rule {rule} (anchor_rule={args.anchor_rule}, ppl_unit={args.ppl_unit}, alpha={args.alpha}, "
-              f"tau_min={args.tau_min})",
-              flush=True)
-        _, _, mix = discover_mixture(model, get_decoder(model), get_lm_head(model), tok, gates, band, LANGS, args,
-                                     info, a.n_probe, records=records)
-        mix.save(os.path.join(a.out_dir, f"mixture_{rule}.json"))
-        res[rule] = summarize(mix, args.ppl_unit)
+    parser = argparse.ArgumentParser()
+    add_discovery_args(parser)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parse_args_with_config(parser, ["--config", "configs/protocol/align.yaml"], ignore_unknown_keys=True)
+    print(f"\n=== anchor mixture (ppl_unit={args.ppl_unit}, tau_min={args.tau_min})", flush=True)
+    _, _, mix = discover_mixture(model, get_decoder(model), get_lm_head(model), tok, gates, band, LANGS, args,
+                                 info, a.n_probe, records=records)
+    mix.save(os.path.join(a.out_dir, "mixture.json"))
+    res["mixture"] = summarize(mix, args.ppl_unit)
     with open(os.path.join(a.out_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(res, f, indent=1, ensure_ascii=False)
 

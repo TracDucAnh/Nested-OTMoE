@@ -35,7 +35,7 @@ def test_alignment_set_is_shared_and_deterministic(clean, tiny):
     assert all(t != "eng_Latn" for _, t in a["items"])
 
 
-@pytest.mark.parametrize("method", ["cpt", "afp", "sara", "router_align", "hidden_ot", "nested_otmoe", "nested_otmoe_en"])
+@pytest.mark.parametrize("method", ["cpt", "afp", "sara", "router_align", "hidden_ot", "nested_otmoe"])
 def test_every_alignment_arm_runs(clean, method):
     _align(clean, method, clean["model"], os.path.join(clean["root"], "align", method))
 

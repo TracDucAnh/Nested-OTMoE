@@ -44,12 +44,12 @@ def test_wasserstein_and_mixture():
     D = normalized_dissimilarity(W)
     assert D[0, 1] < D[0, 2]  # the perturbed copy is closer than an unrelated distribution
 
-    probe = ProbeResult(["a", "b", "c", "d"], [0, 1], sig, np.array([1.0, 1.1, 0.5, 2.0]), np.array([2.0, 2.0, 1.0, 3.0]),
+    probe = ProbeResult(["a", "b", "c", "d"], [0, 1], sig, np.array([1.0, 1.1, 0.5, 2.0]), np.array([2.0, 2.5, 1.0, 3.0]),
                         np.ones(4))
-    # v1 rule (every target has anchors); the v2 competence rule: tests/test_anchor_rule.py
-    mix = build_mixture(probe, D, MacroConfig(eta_quantile=0.75, delta=0.1, max_anchors=2, anchor_rule="entropy"))
+    mix = build_mixture(probe, D, MacroConfig(eta_quantile=0.75, delta=0.1, max_anchors=2))
     assert mix.eligible == [True, True, True, False] and mix.flag("d")
-    for t in mix.languages:
+    assert mix.weights["c"] == {}            # the most competent language has no teacher
+    for t in ["a", "b", "d"]:
         w = mix.weights[t]
         assert t not in w and "d" not in w  # never self, never an ineligible anchor
         assert abs(sum(w.values()) - 1) < 1e-9
@@ -66,9 +66,9 @@ def test_centered_routing_cost_is_zero_iff_the_routings_match():
     # 2 experts at distance 1, teacher routing (0.6, 0.4)
     C = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
     teacher, onehot = torch.tensor([[[0.6, 0.4]]]), torch.tensor([[[1.0, 0.0]]])
-    raw = lambda q: routing_cost(q, C, teacher, centered=False).item()  # noqa: E731
+    raw = lambda q: (q @ C @ teacher.transpose(1, 2)).item()            # noqa: E731   plain expected cost
     cen = lambda q: routing_cost(q, C, teacher).item()                  # noqa: E731
-    assert abs(raw(teacher) - 0.48) < 1e-6 and abs(raw(onehot) - 0.40) < 1e-6   # v1: one-hot beats copying
+    assert abs(raw(teacher) - 0.48) < 1e-6 and abs(raw(onehot) - 0.40) < 1e-6   # plain: one-hot beats copying
     assert cen(teacher) < 1e-7 < cen(onehot)                                       # centered: copying is optimal
     # in general: 1/2 ||mu(q) - mu(q')||^2 with mu(q) = sum_e q_e r_e / ||r_e||
     torch.manual_seed(0)

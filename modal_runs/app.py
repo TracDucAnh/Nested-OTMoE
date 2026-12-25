@@ -7,7 +7,7 @@
 #   export MODAL_PROFILE=<profile>                    # see ~/.modal.toml; never change the active profile here
 #   modal run modal_runs/app.py::diag                 # Stage-2 retrieval measurement on the base model
 #   modal run modal_runs/app.py::diag --n 200 --langs de,fr,ar --tag smoke   # a few minutes
-#   modal run modal_runs/app.py::anchors              # Nested-OTMoE anchor mixture, v2 vs v1 rule (FLORES-200)
+#   modal run modal_runs/app.py::anchors              # Nested-OTMoE anchor mixture (FLORES-200)
 #
 # Output: results/modal_diag/<tag>.json on this machine (and /vol/diag/<tag>.json).
 # Only public data is used (base model, XTREME Tatoeba, FLORES-200 public tarball): no HF token is sent to Modal, `.env` is not uploaded.
@@ -64,7 +64,7 @@ def diag_anchors_remote(n_probe: int = 200) -> str:
     finally:
         VOL.commit()
     return json.dumps({name: Path(out, name).read_text()
-                       for name in ("summary.json", "mixture_competence.json", "mixture_entropy.json")})
+                       for name in ("summary.json", "mixture.json")})
 
 
 @app.function(cpu=4, memory=16 * 1024, volumes={"/vol": VOL}, timeout=20 * 60)
@@ -88,7 +88,7 @@ def tokens():
 
 @app.local_entrypoint()
 def anchors(n_probe: int = 200):
-    """Nested-OTMoE Stage 0/1 on Granite-3.1-3B: anchor mixture under the v2 (competence) and v1 (entropy) rules."""
+    """Nested-OTMoE Step 0/1 on Granite-3.1-3B: the anchor mixture of the protocol config."""
     files = json.loads(diag_anchors_remote.remote(n_probe=n_probe))
     dst = PROJECT / "results" / "modal_diag" / "anchors"
     dst.mkdir(parents=True, exist_ok=True)

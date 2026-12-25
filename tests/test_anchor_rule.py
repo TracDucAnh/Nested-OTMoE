@@ -1,8 +1,5 @@
-"""Nested-OTMoE anchor selection v2 (anchor_rule competence, ppl_unit parallel, alpha 0).
-
-v1 (eligibility = low routing entropy, per-token perplexity) was inverted on Granite-3.1-3B: the strongest languages
-have the highest language-level routing entropy and byte-split scripts the lowest per-token perplexity, so English
-and the 9 next-strongest languages could never teach (docs/CLEAN_PROTOCOL.md §11)."""
+"""Nested-OTMoE anchor selection: competence = log PPL per English token of the same content (ppl_unit parallel),
+the least competent quarter never teaches, a teacher is more competent than its target (docs/CLEAN_PROTOCOL.md §11)."""
 
 import json
 import os
@@ -37,7 +34,7 @@ def _D():
 
 
 def test_competence_rule_teachers_are_more_competent():
-    mix = build_mixture(_probe(), _D(), MacroConfig(alpha=0.0, anchor_rule="competence"))
+    mix = build_mixture(_probe(), _D(), MacroConfig())
     eta = np.quantile(P, 0.75)
     assert mix.eta == eta
     assert mix.eligible == [bool(p <= eta) for p in P]          # the least competent quarter never teaches
@@ -50,25 +47,14 @@ def test_competence_rule_teachers_are_more_competent():
     assert mix.weights["eng_Latn"] == {} and mix.significant["eng_Latn"] == []   # the strongest has no teacher
     assert mix.significant["deu_Latn"] == ["eng_Latn"]
     assert "eng_Latn" in mix.weights["mya_Mymr"] and len(mix.significant["mya_Mymr"]) >= 2   # multi-anchor
-    assert mix.config["anchor_rule"] == "competence"
     assert mix.anchors_for("eng_Latn", set(LANGS)) == {}        # English items keep only the LM term
 
 
 def test_tau_has_a_floor():
     """deu has a single candidate teacher (eng): IQR = 0, so tau falls back to the floor tau_min."""
-    mix = build_mixture(_probe(), _D(), MacroConfig(alpha=0.0, tau_min=0.1))
+    mix = build_mixture(_probe(), _D(), MacroConfig(tau_min=0.1))
     assert mix.significant["deu_Latn"] == ["eng_Latn"] and mix.tau["deu_Latn"] == 0.1
     assert all(mix.tau[t] >= 0.1 for t in LANGS if mix.significant[t])
-
-
-def test_entropy_rule_reproduces_the_v1_inversion():
-    """v1 with per-token perplexities (byte-split scripts look easy) excludes every strong language."""
-    per_token = np.array([2.6, 2.0, 1.9, 2.3, 1.2, 3.7, 2.8, 0.94])
-    mix = build_mixture(_probe(log_ppl=per_token), _D(), MacroConfig(alpha=1.0, anchor_rule="entropy"))
-    not_elig = {l for l, e in zip(LANGS, mix.eligible) if not e}
-    assert {"eng_Latn", "fra_Latn"} <= not_elig
-    assert all("eng_Latn" not in w for w in mix.weights.values())
-    assert mix.weights["eng_Latn"]                                # and English itself is pulled to weak anchors
 
 
 def test_probe_texts_return_the_parallel_reference():
@@ -101,18 +87,15 @@ def test_parallel_perplexity_divides_by_the_english_tokens(clean):
     assert np.isclose(par.log_ppl[1], tokp.log_ppl[1] * n(de) / n(en))   # same total NLL, English denominator
 
 
-def test_v1_nested_runs_are_another_method_version():
-    old = {"method": "nested_otmoe", "ppl_unit": "token", "alpha": 1.0, "num_train_epochs": 3}   # no anchor_rule
-    new = {"method": "nested_otmoe", "anchor_rule": "competence", "ppl_unit": "parallel", "alpha": 0.0,
-           "num_train_epochs": 3}
+def test_runs_from_before_the_current_method_are_another_version():
+    old = {"method": "nested_otmoe", "ppl_unit": "token", "alpha": 1.0, "num_train_epochs": 3}   # v1: no tau_min
+    new = {"method": "nested_otmoe", "ppl_unit": "parallel", "tau_min": 0.1, "num_train_epochs": 3}
     diff = budget_diff(old, new)
-    assert set(diff) == {"anchor_rule", "ppl_unit", "alpha"} and diff["anchor_rule"] == ("entropy", "competence")
+    assert set(diff) == {"ppl_unit", "tau_min"} and diff["tau_min"] == (0.0, 0.1)
     assert budget_diff(new, new) == {}
-    # the EN-anchor ablation does not use the mixture: its runs stay valid
-    assert budget_diff({**old, "method": "nested_otmoe_en"}, {**new, "method": "nested_otmoe_en"}) == {}
 
 
-def test_v1_nested_arm_and_its_downstream_jobs_rerun(tmp_path):
+def test_old_nested_arm_and_its_downstream_jobs_rerun(tmp_path):
     """Archiving itself: test_scheduler.test_stale_budget_detected_and_archived."""
     from otmoe.pipeline import build_jobs, load_plan, stale_jobs
 
@@ -121,6 +104,7 @@ def test_v1_nested_arm_and_its_downstream_jobs_rerun(tmp_path):
     plan["run_dir"] = str(tmp_path / "run")
     plan["hub"]["namespace"] = None
     jobs = build_jobs(plan, use_hub=False)
+    assert not any("nested_otmoe_en" in j for j in jobs)          # the EN-anchor ablation is gone
     with open(os.path.join(root, plan["align_config"])) as f:
         proto = yaml.safe_load(f)
 
@@ -133,17 +117,12 @@ def test_v1_nested_arm_and_its_downstream_jobs_rerun(tmp_path):
             with open(os.path.join(d, "config.yaml"), "w") as f:
                 yaml.safe_dump({"num_train_epochs": proto["num_train_epochs"], **cfg}, f)
 
-    v1 = {"ppl_unit": "token", "alpha": 1.0, "beta": 1.0, "eta_quantile": 0.75}
-    finish("align/nested_otmoe/s42", {"method": "nested_otmoe", **v1})
+    finish("align/nested_otmoe/s42", {"method": "nested_otmoe", "ppl_unit": "token", "alpha": 1.0, "beta": 1.0,
+                                      "eta_quantile": 0.75})
     finish("diag/nested_otmoe/s42")
     finish("ft/nested_otmoe/xnli/s42")
-    finish("align/nested_otmoe_en/s42", {"method": "nested_otmoe_en", **v1, "fixed_anchors": ["eng_Latn"]})
-    finish("ft/nested_otmoe_en/xnli/s42")
     finish("align/sara/s42", {"method": "sara"})
     stale = stale_jobs(jobs)
     assert {"align/nested_otmoe/s42", "diag/nested_otmoe/s42", "ft/nested_otmoe/xnli/s42"} <= set(stale), stale
-    assert "anchor_rule entropy != competence" in stale["align/nested_otmoe/s42"]
-    # the EN-anchor ablation shares the micro OT: the centered token cost makes it re-run too
-    assert {"align/nested_otmoe_en/s42", "ft/nested_otmoe_en/xnli/s42"} <= set(stale)
-    assert "micro_cost raw != centered" in stale["align/nested_otmoe_en/s42"]
+    assert "tau_min 0.0 != 0.1" in stale["align/nested_otmoe/s42"]
     assert "align/sara/s42" not in stale

@@ -75,10 +75,9 @@ def _same(a, b) -> bool:
 # another method version: run_plan.py re-runs it (and everything built on its adapter) and the trainer refuses to
 # resume it. key -> value assumed when an older config.yaml lacks the key (None: compare only when present).
 METHOD_KEYS = {
-    "nested_otmoe": {"anchor_rule": "entropy", "ppl_unit": None, "alpha": None, "beta": None, "eta_quantile": None,
-                     "tau0": None, "tau_min": 0.0, "delta": None, "max_anchors": None, "probe_samples": None,
-                     "micro_cost": "raw"},
-    "nested_otmoe_en": {"micro_cost": "raw"},   # same micro OT, fixed English anchor
+    # a missing tau_min marks every run from before the current method (v1 anchor rule / token cost): re-run
+    "nested_otmoe": {"ppl_unit": None, "beta": None, "eta_quantile": None, "tau0": None, "tau_min": 0.0,
+                     "delta": None, "max_anchors": None, "probe_samples": None},
 }
 
 

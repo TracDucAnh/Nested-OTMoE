@@ -45,7 +45,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 MAIN = "nested_otmoe"
 REFERENCES = ("none", "cpt")
-ABLATIONS = ("nested_otmoe_en",)
+ABLATIONS = ()   # variants of the main method from the plan (`variants:`) are reported as ablations
 NI_MARGIN = 0.5      # non-inferiority margin (points) of go/no-go criterion 2, fixed before seeing results
 INFERENCE = ("router_steering", "incline")   # no representation stage (they act at inference on a fine-tuned model)
 from otmoe.config import REPRESENT_PROTOCOL  # noqa: E402

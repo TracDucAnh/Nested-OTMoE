@@ -174,7 +174,6 @@ $S(t)\subseteq A(t)$ holds the top-weighted anchors until $\sum_{S(t)}w\ge 1-\de
 ($\delta=0.1$). In a record, the weights are renormalized over the anchors the record contains:
 $\tilde w_x(t)$. All of this is computed once on the base model and held constant during training. The most
 competent language (English) has $A(t)=\emptyset$ and keeps only the LM and load-balancing terms.
-\emph{Ablation} \texttt{nested\_otmoe\_en}: $S(t)=\{\mathrm{en}\}$, $\tilde w=1$.
 
 \paragraph{Step 2 -- micro OT: token-level routing alignment.}
 For an item with target sentence $y^t$ ($n$ tokens) and anchor translation $y^x$, $x\in S(t)$ ($m$ tokens):
@@ -217,8 +216,7 @@ not $q=\bar q$. The two subtracted terms depend only on $i$ or only on $j$, so t
         and the same $\lambda_{\mathrm{LB}}$. Arms differ \emph{only} in their objective. FLORES is used only
         for alignment, so no FLORES-based benchmark is reported.
   \item \textbf{Arms.} References: no-align, CPT. Trained prior work: AFP, SARA, Router-Align, Hidden-OT.
-        Inference-time prior work: Router Steering, INCLINE. Ours: \texttt{nested\_otmoe}. Ablation:
-        \texttt{nested\_otmoe\_en} (single English anchor).
+        Inference-time prior work: Router Steering, INCLINE. Ours: \texttt{nested\_otmoe}.
   \item \textbf{Retrieval measurement.} Hidden states are mean-pooled \emph{without the first token} (it carries a
         massive activation) and centered per language before cosine nearest-neighbour search.
   \item \textbf{Backbones and statistics.} 3B (Granite-3.1-3B-A800M) $\to$ 8B $\to$ 14--30B, with go/no-go
@@ -230,22 +228,19 @@ not $q=\bar q$. The two subtracted terms depend only on $i$ or only on $j$, so t
 \begin{enumerate}[label=\textbf{H\arabic*}]
   \item Multi-anchor routing alignment improves zero-shot XTREME transfer over English-only alignment methods
         (AFP, SARA, Router-Align, Hidden-OT) at equal budget, most of all on \emph{far} languages.
-  \item The gain comes from the anchor mixture and not just from routing OT:
-        \texttt{nested\_otmoe} $>$ \texttt{nested\_otmoe\_en}.
   \item Alignment does not cost English ability (MMLU-en within the non-inferiority margin) and improves
         retrieval before any fine-tuning (Stage~2).
 \end{enumerate}
 
-\paragraph{Design notes (v2; the v1 choices are kept as ablations).}
+\paragraph{Design notes (why the current choices).}
 \begin{itemize}
   \item \emph{Anchor rule.} An earlier rule used routing entropy as competence. On Granite-3B that rule is
         inverted: high-resource languages spread over many experts, so it excluded English, French, Spanish,
         German, Chinese and the other strong languages from teaching. The current rule uses only parallel log-PPL
-        and requires the teacher to be more competent than its target (\texttt{anchor\_rule: entropy} restores
-        the old rule).
+        and requires the teacher to be more competent than its target.
   \item \emph{Token cost.} The earlier $\kappa=q^\top C\bar q$ rewarded collapse. Example: two experts at distance
         1 and $\bar q=(0.6,0.4)$. Copying the teacher costs $0.48$, while putting all mass on expert~1 costs
-        $0.40$. The centered cost gives $0$ and $0.16$ (\texttt{micro\_cost: raw} restores the old cost).
+        $0.40$. The centered cost gives $0$ and $0.16$.
 \end{itemize}
 
 \end{document}

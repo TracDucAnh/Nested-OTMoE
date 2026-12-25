@@ -11,7 +11,7 @@ stage, baseline pool (toàn prior work), ngân sách huấn luyện chung, bench
 | Hạng mục | Protocol cũ | Protocol mới |
 |---|---|---|
 | Thứ tự stage | Task SFT tiếng Anh và alignment **xen kẽ trong cùng một lần train** | Tách hẳn: **align (không dữ liệu task) → đo biểu diễn → fine-tune từng task → đánh giá** |
-| Baseline | Nhiều biến thể của chính phương pháp (SFT, các ablation) | 6 prior work: AFP, SARA, Router-Align (Bandarkar et al.), Hidden-OT (Dinh et al.), Router Steering, INCLINE + 2 tham chiếu (no-align, CPT) + 1 ablation |
+| Baseline | Nhiều biến thể của chính phương pháp (SFT, các ablation) | 6 prior work: AFP, SARA, Router-Align (Bandarkar et al.), Hidden-OT (Dinh et al.), Router Steering, INCLINE + 2 tham chiếu (no-align, CPT) |
 | Benchmark | XNLI / XQuAD / MMMLU bằng prompting zero-shot ngay sau alignment | **XTREME** (fine-tune tiếng Anh → zero-shot cross-lingual), cộng XCOPA / XStoryCloze / MMMLU / MMLU-en cho LLM |
 | FLORES | Vừa nằm trong dữ liệu align vừa có thể dùng để đánh giá | FLORES **chỉ** dùng để align; mọi benchmark dựng trên FLORES (Belebele, MT trên FLORES, MEXA-FLORES) bị bỏ |
 | Dữ liệu align | Mỗi method một cách lấy mẫu | **Một file chung** (`xtreme40.json`, có sha256), cùng item, cùng thứ tự, cùng số bước |
@@ -34,8 +34,8 @@ stage, baseline pool (toàn prior work), ngân sách huấn luyện chung, bench
    → Theo đúng tinh thần XTREME: task nào có tập train tiếng Anh thì fine-tune trên tiếng Anh rồi đánh giá
    zero-shot trên các ngôn ngữ đích. Chỉ benchmark không có tập train mới đánh giá zero-shot.
 3. **Baseline là biến thể của chính mình.** So với SFT hay các ablation không chứng minh được gì so với tài liệu.
-   → Baseline pool gồm 6 prior work dùng chung được phần align (mục 4). Ablation (`nested_otmoe_en`) được báo cáo
-   riêng.
+   → Baseline pool gồm 6 prior work dùng chung được phần align (mục 4). Biến thể của phương pháp chính (nếu có,
+   `variants` trong plan) được báo cáo riêng như ablation.
 4. **Ngân sách không đều.** Số bước, dữ liệu và vị trí LoRA (có method có LoRA router) khác nhau giữa các method.
    → Một file cấu hình align chung ([configs/protocol/align.yaml](../configs/protocol/align.yaml)): cùng tập item,
    cùng thứ tự (`PLAN_STREAM_TAG=7`, seed cố định), cùng 3 epoch, cùng batch 64, cùng LR, cùng LoRA r=16 trên
@@ -58,7 +58,7 @@ stage, baseline pool (toàn prior work), ngân sách huấn luyện chung, bench
 backbone (base, không chỉnh)
   │
   ├─ Stage 1  ALIGN  (mỗi arm có huấn luyện; dữ liệu chung, ngân sách chung)  ── push adapter → HF Hub
-  │             none | cpt | afp | sara | router_align | hidden_ot | nested_otmoe | nested_otmoe_en
+  │             none | cpt | afp | sara | router_align | hidden_ot | nested_otmoe
   │
   ├─ Stage 2  REPRESENTATION  Tatoeba / BUCC retrieval, routing divergence  (trước khi fine-tune)
   │
@@ -152,8 +152,7 @@ kiểm soát "chỉ cần thấy thêm văn bản đa ngữ".
 | `hidden_ot` | Dinh et al. (2026) | train | OT entropic (Sinkhorn, ε = 0.05, 50 vòng, plan không gradient) giữa token đích và token English ở hidden state layer giữa, chi phí 1 − cos; + MSE giữ biểu diễn English so với mô hình đông lạnh; + λ_LB·LB | **Đảo thứ tự stage**: bài gốc fine-tune trước rồi align sau; ở đây align trước rồi fine-tune, để khớp protocol chung |
 | `router_steering` | Bandarkar et al. (ICLR 2026), *Multilingual Routing in Mixture-of-Experts* | inference | Tìm expert đặc thù task (tần suất kích hoạt trên prompt task tiếng Anh trừ câu English tổng quát của tập chung); soft steering trên middle band | Không huấn luyện. Lưới {τ ∈ 0.1, 0.2} × {λ ∈ 0.5, 1.0} |
 | `incline` | Wang et al. (ACL 2025), *INCLINE* | inference | W_l theo bình phương tối thiểu trên hidden state token cuối của 500 cặp song song/ngôn ngữ (lấy từ tập chung); h ← h + α·W_l h ở token cuối, mọi layer | Không huấn luyện. Lưới α ∈ {0.1, 0.25, 0.5, 1.0}. Chỉ áp dụng cho task cấp câu (XNLI, PAWS-X) và zero-shot; với POS/NER/QA thì N/A |
-| **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB. **Chọn anchor v2** (`anchor_rule: competence`): competence = log-PPL của cùng nội dung FLORES tính theo nats trên mỗi token tiếng Anh (`ppl_unit: parallel`), không dùng entropy routing (α = 0); 25% ngôn ngữ kém nhất không được dạy; thầy phải giỏi hơn trò; tối đa 4 anchor; τ(t) có sàn 0,1. Chi phí token: ½‖μ(q) − μ(q̄)‖² (`micro_cost: centered`), bằng 0 khi routing đích khớp routing anchor | Dùng tập chung, middle band mặc định. Lý do đổi: §11 mục 14 |
-| `nested_otmoe_en` | ablation | train | Như trên nhưng anchor cố định = English | Tách riêng đóng góp của "nhiều anchor" |
+| **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB. **Chọn anchor**: competence = log-PPL của cùng nội dung FLORES tính theo nats trên mỗi token tiếng Anh (`ppl_unit: parallel`), không dùng entropy routing; 25% ngôn ngữ kém nhất không được dạy; thầy phải giỏi hơn trò; tối đa 4 anchor; τ(t) có sàn 0,1. Chi phí token: ½‖μ(q) − μ(q̄)‖², bằng 0 khi routing đích khớp routing anchor | Dùng tập chung, middle band mặc định. Lý do đổi: §11 mục 14 |
 
 **Đã xem xét nhưng loại** (ghi trong phần Related Work):
 - RA-MoE (2026): cần nhãn task trong lúc align, không tách được stage task-free.
@@ -238,7 +237,7 @@ trong dữ liệu align. Benchmark prompting XNLI/XQuAD của protocol cũ đư�
   rút seed có hoàn lại (khi có từ 2 seed, để phương sai giữa các seed vào khoảng tin cậy), rồi rút lại câu test
   trong từng ngôn ngữ, cùng chỉ số câu cho cả hai arm (paired). Báo cáo Δ trung bình theo seed, CI 95%, p một
   phía và Δ của từng seed. So sánh: (i) mỗi arm với `none`; (ii) Nested-OTMoE với baseline tốt nhất của từng bộ
-  dữ liệu; (iii) Nested-OTMoE với từng ablation (`nested_otmoe_en`, các biến thể).
+  dữ liệu; (iii) Nested-OTMoE với từng biến thể (`variants`), nếu có.
 - Near/far: chia ngôn ngữ tại trung vị routing divergence của backbone chưa align. Báo cáo Δ so với `none` cho
   từng nhóm. Đây là kiểm định trực tiếp giả thuyết của phương pháp: nhiều anchor có lợi hơn với ngôn ngữ "xa".
 - Script `scripts/collect_and_analyze.py` sinh `report.md`, `tables.tex` (booktabs), `summary.json`,
@@ -300,11 +299,11 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
 2. Nested-OTMoE **không kém hơn** baseline tốt nhất (non-inferiority, biên δ = 0.5 điểm, cố định từ trước): cận
    dưới CI 95% của Δ(Nested − baseline tốt nhất) > −0.5 trên ít nhất 5/7 bộ XTREME-FT. "Không thua có ý nghĩa
    thống kê" chưa đủ, vì một CI rộng (ít seed, ít câu) luôn cho kết luận đó.
-3. Nested-OTMoE > `nested_otmoe_en` (nhiều anchor có đóng góp thực): Δ > 0 với p < 0.05 trên ít nhất một nửa
-   số bộ XTREME-FT (so sánh (iii) ở trên).
-4. MMLU-en giảm không quá 1 điểm so với `none`.
+3. MMLU-en giảm không quá 1 điểm so với `none`.
 
-Đạt 1, 2, 4 thì lên 8B. Không đạt thì phân tích theo near/far và routing divergence trước khi tốn compute.
+Đạt cả 3 thì lên 8B. (Ablation anchor cố định = English, `nested_otmoe_en`, đã bị bỏ ngày 25/12/2026 theo quyết
+định của nhóm; đóng góp riêng của "nhiều anchor" vì thế không được tách bằng thí nghiệm, chỉ được đọc gián tiếp
+qua phân tích near/far và so với các baseline chỉ dùng English.) Không đạt thì phân tích theo near/far và routing divergence trước khi tốn compute.
 
 ---
 
@@ -403,34 +402,34 @@ OLMoE-1B-7B không được chọn vì chủ yếu là tiếng Anh.
      ngôn ngữ mã hoá cùng một nội dung, nên đây là chi phí của nội dung đó tính theo nats trên mỗi token tiếng
      Anh, so sánh được giữa các chữ viết và cách tách token (tinh thần của Mielke et al., 2019). Với tiếng Anh, nó
      bằng log PPL thường.
-   - α = 0: bỏ entropy routing khỏi competence.
+   - Bỏ entropy routing khỏi competence (chỉ còn được đo và vẽ để tham khảo).
    - Được làm anchor: log PPL ≤ q75, tức 25% kém nhất không dạy.
    - A(t) chỉ gồm ngôn ngữ **giỏi hơn t**. Ngôn ngữ giỏi nhất (tiếng Anh) không có thầy, nên item tiếng Anh chỉ
-     học LM, giống bản `nested_otmoe_en`.
+     học LM.
    - Trọng số và S(t) giữ nguyên công thức. τ(t) có thêm sàn: τ(t) = max(τ0·IQR, τ_min), τ_min = 0,1 (D được
      chuẩn hoá về trung bình 1, nên sàn bằng 10% khoảng cách trung bình). Ngôn ngữ giỏi thứ hai (fr) chỉ có một
      ứng viên thầy, nên IQR = 0. Trên Granite có 5 ngôn ngữ có τ < 0,1 (zho 0,04, jpn 0,07…), làm trọng số dồn
      gần hết vào một thầy. Sàn 0,1 làm mềm 5 ngôn ngữ này mà vẫn giữ jpn ← zho; sàn 0,2 làm mất tín hiệu đó.
 
    Kiểm chứng trên Granite-3.1-3B gốc, chạy trên Modal (`modal_runs/diag_anchors.py`, 200 câu FLORES-200 dev):
-   - v1 tái hiện đúng 10 ngôn ngữ bị loại của server.
-   - v2 xếp hạng eng 2,59 < fr < pt < de < it < nl < es < zh < ja < id, …, kém nhất ka 9,64. Ví dụ anchor:
-     afr ← nld, deu, por, fra; jpn ← zho 0,59; fra ← eng; các ngôn ngữ yếu (hi, sw, yo, my, ka) ← eng, fra, por, deu.
+   - Quy tắc v1 tái hiện đúng 10 ngôn ngữ bị loại của server.
+   - Quy tắc mới xếp hạng eng 2,59 < fr < pt < de < it < nl < es < zh < ja < id, …, kém nhất ka 9,64. Ví dụ anchor:
+     afr ← nld, deu, por, fra; jpn ← zho 0,41 (sau khi có sàn τ); fra ← eng; các ngôn ngữ yếu (hi, sw, yo, my, ka) ← eng, fra, por, deu.
 
    **Chi phí token của micro OT (cùng đợt).** v1 dùng κ = qᵀC q̄ (q: routing của token đích, q̄: của token anchor).
    κ tuyến tính theo q nên cực tiểu là routing one-hot chứ không phải q = q̄. Ví dụ: 2 expert cách nhau 1 và
    q̄ = (0,6; 0,4); chép đúng thầy cho κ = 0,48, dồn hết vào expert 1 cho κ = 0,40. Loss vì thế đẩy routing về
-   one-hot thay vì khớp thầy. v2 (`micro_cost: centered`) trừ ½qᵀCq + ½q̄ᵀCq̄. Vì C = 1 − cos giữa các hàng router
+   one-hot thay vì khớp thầy. Chi phí mới trừ ½qᵀCq + ½q̄ᵀCq̄. Vì C = 1 − cos giữa các hàng router
    r_e, chi phí bằng ½‖μ(q) − μ(q̄)‖² với μ(q) = Σ_e q_e r_e/‖r_e‖. Chi phí này bằng 0 khi hai routing khớp nhau.
    Hai số hạng trừ đi chỉ phụ thuộc token đích hoặc token anchor, nên plan OT giữ nguyên; chỉ giá trị loss và
-   gradient theo q thay đổi. `nested_otmoe_en` dùng cùng micro OT, nên cũng phải train lại.
+   gradient theo q thay đổi.
 
-   Quy tắc v1 vẫn chạy được (`anchor_rule: entropy, ppl_unit: token, alpha: 1, tau_min: 0, micro_cost: raw`) để
-   làm ablation. `run_plan.py` coi run `nested_otmoe` theo v1 là phiên
-   bản phương pháp khác (`METHOD_KEYS` trong `otmoe/config.py`): run đó và mọi job xây trên adapter của nó
-   (represent, diag, fine-tune, zero-shot) bị đánh dấu `[stale]` và chạy lại; trainer từ chối resume nó. Một
-   run align mới (không resume) xoá file cũ trong repo adapter trên HF trước khi push, nên kết quả mới ghi đè
-   hoàn toàn bản cũ; bản cũ vẫn còn trong lịch sử commit của repo.
+   **v1 đã bị xoá hoàn toàn (25/12/2026).** Code không còn quy tắc entropy, chi phí qᵀCq̄, tham số α hay anchor
+   cố định. Checkpoint v1 của `nested_otmoe` và toàn bộ arm `nested_otmoe_en` đã bị xoá khỏi HF (repo adapter và
+   file kết quả; lịch sử repo kết quả đã được squash). `run_plan.py` vẫn nhận ra một run `nested_otmoe` cũ còn sót
+   (config thiếu `tau_min`, `METHOD_KEYS` trong `otmoe/config.py`): run đó và mọi job xây trên adapter của nó bị
+   đánh dấu `[stale]` và chạy lại; trainer từ chối resume nó. Một run align mới (không resume) xoá file cũ trong
+   repo adapter trên HF trước khi push.
 
 ## 12. Tài liệu tham khảo
 

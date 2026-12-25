@@ -24,7 +24,7 @@ align_set: data/alignment_set/xtreme40.json
 
 arms:
   # 'none' (no alignment) is always included as the reference arm
-  trained: [cpt, afp, sara, router_align, hidden_ot, nested_otmoe, nested_otmoe_en]
+  trained: [cpt, afp, sara, router_align, hidden_ot, nested_otmoe]
   inference: [router_steering, incline]
 
 # extra trained arms = an alignment method + extra align.py flags (ablations); each gets every downstream job and

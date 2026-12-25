@@ -10,7 +10,7 @@ một **hỗn hợp anchor** được tìm trong chính không gian routing củ
 > | Stage | Script | Module |
 > |---|---|---|
 > | dữ liệu | `scripts/data/prepare_alignment_set.py`, `scripts/data/prepare_xtreme.py` | `otmoe/align/data.py`, `otmoe/xtreme/languages.py` |
-> | 1. align | `scripts/align.py --method {cpt,afp,sara,hidden_ot,nested_otmoe,nested_otmoe_en}` | `otmoe/align/objectives.py`, `otmoe/methods/nested_otmoe/` |
+> | 1. align | `scripts/align.py --method {cpt,afp,sara,hidden_ot,nested_otmoe}` | `otmoe/align/objectives.py`, `otmoe/methods/nested_otmoe/` |
 > | 2. biểu diễn | `scripts/eval_represent.py` | `otmoe/represent/` |
 > | 3. XTREME | `scripts/finetune_eval.py [--intervention router_steering\|incline]` | `otmoe/xtreme/`, `otmoe/interventions/` |
 > | 4. zero-shot | `scripts/eval_zeroshot.py` | `otmoe/zeroshot/` |

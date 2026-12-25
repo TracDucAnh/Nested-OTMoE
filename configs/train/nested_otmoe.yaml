@@ -16,16 +16,14 @@ ot_layers: null              # middle band M for OT; null = the LoRA band
 align_data_dir: data/processed_alignment
 probe_source: flores
 probe_samples: 200
-anchor_rule: entropy         # legacy pipeline: v1 rule kept as it was (the clean protocol uses `competence`)
-ppl_unit: token
+ppl_unit: parallel           # nats per English token of the same content
 expert_repr: router          # mu_e = router rows ("centroid": routing-weighted mean hidden state)
-alpha: 1.0
 beta: 1.0
 
 # Stage 1 -- Wasserstein dissimilarity, mixture, roles
-eta_quantile: 0.75           # eta = upper quartile of routing entropies
+eta_quantile: 0.75           # eta = upper quartile of log PPL (the least competent quarter never teaches)
 tau0: 1.0
-tau_min: 0.0                 # legacy pipeline: v1 (no floor)
+tau_min: 0.1                 # floor of tau(t) (D has mean 1)
 delta: 0.1
 max_anchors: 4
 macro_eps: 0.05
@@ -51,4 +49,3 @@ lambda_ot: 0.1
 lambda_lm: 1.0
 lambda_lb: null              # null = lb_loss_coef
 trusted_target_weight: 1.0
-micro_cost: raw              # legacy pipeline: v1 token cost

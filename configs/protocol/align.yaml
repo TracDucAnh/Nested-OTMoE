@@ -51,14 +51,11 @@ hidden_ot_keep: 1.0
 # Probe sentences (Stage 0) are drawn from the SHARED alignment set (its FLORES records, which cover every
 # language), so Nested-OTMoE sees no sentence the other arms do not: align_data_dir / probe_source are unused here.
 probe_samples: 200
-# Anchor selection v2 (2026-12-25, docs/CLEAN_PROTOCOL.md §11): competence = perplexity of the SAME FLORES content
-# in nats per English token (`parallel`), routing entropy dropped (alpha 0: on Granite it is highest for the
-# strongest languages), the least competent quarter never teaches, and a teacher must be more competent than its
-# target. v1 (anchor_rule entropy, ppl_unit token, alpha 1) excluded English and the 9 next-strongest languages.
-anchor_rule: competence
+# Anchor selection (docs/CLEAN_PROTOCOL.md §11 item 14): competence = perplexity of the SAME FLORES content in nats
+# per English token (`parallel`), the least competent quarter never teaches, a teacher must be more competent than
+# its target, at most 4 anchors.
 ppl_unit: parallel
 expert_repr: router
-alpha: 0.0
 beta: 1.0
 eta_quantile: 0.75
 tau0: 1.0
@@ -70,7 +67,6 @@ macro_iters: 200
 debias: false
 micro_eps: 0.1
 micro_iters: 20
-micro_cost: centered             # kappa = 1/2 ||mu(q) - mu(q')||^2: 0 iff target and anchor routing match (v1 raw q^T C q' rewards one-hot routing)
 prior: none
 prior_rho: 0.0
 detach_anchor: true

@@ -28,13 +28,13 @@ SURFACE = "#ffffff"
 SLOTS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 NEUTRAL_DARK, NEUTRAL_LIGHT = "#666666", "#9c9c9c"
 
-ARM_ORDER = ["none", "cpt", "afp", "sara", "router_align", "hidden_ot", "router_steering", "incline", "nested_otmoe_en",
+ARM_ORDER = ["none", "cpt", "afp", "sara", "router_align", "hidden_ot", "router_steering", "incline",
              "nested_otmoe"]
 ARM_LABEL = {"none": "No alignment", "cpt": "CPT", "afp": "AFP", "sara": "SARA", "router_align": "Router-Align",
              "hidden_ot": "Hidden-OT", "router_steering": "Router Steering", "incline": "INCLINE",
-             "nested_otmoe_en": "Nested-OTMoE (EN anchor)", "nested_otmoe": "Nested-OTMoE"}
+             "nested_otmoe": "Nested-OTMoE"}
 ARM_COLORS = {"nested_otmoe": SLOTS[0], "router_align": SLOTS[1], "afp": SLOTS[2], "sara": SLOTS[3],
-              "hidden_ot": SLOTS[4], "router_steering": SLOTS[5], "incline": SLOTS[6], "nested_otmoe_en": SLOTS[7],
+              "hidden_ot": SLOTS[4], "router_steering": SLOTS[5], "incline": SLOTS[6],
               "none": NEUTRAL_DARK, "cpt": NEUTRAL_LIGHT}
 MAIN_ARM = "nested_otmoe"
 

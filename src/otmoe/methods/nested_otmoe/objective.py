@@ -6,12 +6,11 @@ anchors. Per item, only the significant anchors S(t) present in the tuple are us
 
 For a target sentence u^t and anchor sentence u^x, at every layer l in M:
     q_k = g^l(h_{u^t,k}),  q'_k' = g^l(h_{u^x,k'})        (router softmax, E-dim)
-    kappa^l(k, k') = q_k^T C^l q'_k' - 1/2 q_k^T C^l q_k - 1/2 q'_k'^T C^l q'_k'      (micro_cost centered)
+    kappa^l(k, k') = q_k^T C^l q'_k' - 1/2 q_k^T C^l q_k - 1/2 q'_k'^T C^l q'_k'
                    = 1/2 || mu(q_k) - mu(q'_k') ||^2,   mu(q) = sum_e q_e r_e / ||r_e||  (C^l = 1 - cos of the rows r_e)
-    It is 0 iff the two routing decisions coincide (up to the router geometry). The raw expected cost q^T C q'
-    (micro_cost raw, v1) is linear in q, so its minimum is a one-hot routing, not q = q': it rewards collapsing
-    onto the expert closest to the teacher instead of matching the teacher. The subtracted terms only depend on
-    k or on k', so the OT plan is the same; only the value (and the gradient w.r.t. q) changes.
+    It is 0 iff the two routing decisions coincide (up to the router geometry). The plain expected cost q^T C q'
+    would be linear in q, so its minimum is a one-hot routing, not q = q'. The subtracted terms only depend on k or
+    on k', so they leave the OT plan unchanged.
     gamma* = argmin_gamma <kappa^l, gamma> - eps H(gamma) + rho KL(gamma || gamma0)   (uniform token marginals)
     L^l_OT(t, x) = <kappa^l, gamma*>
 gamma* is computed without gradient (envelope theorem: d/dkappa of the OT value is gamma*); anchors are the
@@ -61,18 +60,14 @@ def add_discovery_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--probe_samples", type=int, default=200, help="probe sentences per language")
     g.add_argument("--probe_batch_size", type=int, default=16)
     g.add_argument("--probe_max_length", type=int, default=256)
-    g.add_argument("--anchor_rule", default="competence", choices=["competence", "entropy"],
-                   help="who may teach whom (macro.py): competence = least competent quarter never teaches and a "
-                        "teacher is more competent than its target (v2); entropy = low routing entropy (v1)")
     g.add_argument("--ppl_unit", default="parallel", choices=["parallel", "token", "char"],
                    help="log PPL per English token of the parallel content (parallel), per token, or per character")
     g.add_argument("--expert_repr", default="router", choices=["router", "centroid"],
                    help="mu_e for C^l: router weight rows, or routing-weighted mean hidden state of expert e")
-    g.add_argument("--alpha", type=float, default=0.0, help="weight of routing entropy in the competence score")
     g.add_argument("--beta", type=float, default=1.0)
     g.add_argument("--eta_quantile", type=float, default=0.75)
     g.add_argument("--tau0", type=float, default=1.0)
-    g.add_argument("--tau_min", type=float, default=0.1, help="floor of tau(t) (D has mean 1); 0 = v1 (no floor)")
+    g.add_argument("--tau_min", type=float, default=0.1, help="floor of tau(t) (D has mean 1)")
     g.add_argument("--delta", type=float, default=0.1)
     g.add_argument("--max_anchors", type=int, default=4)
     g.add_argument("--macro_eps", type=float, default=0.05)
@@ -98,8 +93,6 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--target_balance", action=argparse.BooleanOptionalAction, default=True,
                    help="each target language gets the same share of align items")
     g.add_argument("--micro_eps", type=float, default=0.1)
-    g.add_argument("--micro_cost", default="centered", choices=["centered", "raw"],
-                   help="token cost: centered = 1/2 ||mu(q) - mu(q')||^2 (0 iff the routings match); raw = q^T C q' (v1)")
     g.add_argument("--micro_iters", type=int, default=20)
     g.add_argument("--prior", default="none", choices=["none", "diagonal"], help="KL prior gamma0 (fast_align-style)")
     g.add_argument("--prior_rho", type=float, default=0.0)
@@ -108,17 +101,14 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--lambda_ot", type=float, default=0.1, help="per-layer OT value is in [0, 2], summed over M")
     g.add_argument("--lambda_lm", type=float, default=1.0, help="causal LM loss on the target sentence")
     g.add_argument("--lambda_lb", type=float, default=None, help="default: --lb_loss_coef")
-    g.add_argument("--fixed_anchors", nargs="*", default=None,
-                   help="ablation: replace the discovered mixture by these anchors (e.g. eng_Latn), equal weights")
     g.add_argument("--trusted_target_weight", type=float, default=1.0,
                    help="OT weight of targets with flag(t)=0 (already competent); 1.0 disables the guard rail")
 
 
 def macro_config(args) -> MacroConfig:
-    return MacroConfig(alpha=args.alpha, beta=args.beta, eta_quantile=args.eta_quantile, tau0=args.tau0,
+    return MacroConfig(beta=args.beta, eta_quantile=args.eta_quantile, tau0=args.tau0, tau_min=args.tau_min,
                        delta=args.delta, max_anchors=args.max_anchors, eps=args.macro_eps, n_iters=args.macro_iters,
-                       debias=args.debias, anchor_rule=getattr(args, "anchor_rule", "entropy"),
-                       tau_min=getattr(args, "tau_min", 0.0))
+                       debias=args.debias)
 
 
 def discover_mixture(model, decoder, lm_head, tokenizer, gates, ot_layers: Sequence[int], languages: Sequence[str],
@@ -206,7 +196,7 @@ class NestedOTMoEObjective(AlignObjective):
             self.plan = BalancedStreamPlan(len(self.item_rec), ctx.dist.world_size, ctx.dist.rank, a.seed,
                                            a.align_batch_size, None, stream_tag=PLAN_STREAM_TAG)
             logger.info(f"{self.name}: shared set, {len(self.item_rec)} items, M={self.ot_layers}, "
-                        f"anchors={'fixed ' + str(a.fixed_anchors) if a.fixed_anchors else 'mixture'}")
+                        "anchors=mixture")
             logger.info("anchor mixtures (top-3 of w(t)):\n" + self.mixture.summary())
             return
 
@@ -241,10 +231,6 @@ class NestedOTMoEObjective(AlignObjective):
         logger.info("anchor mixtures (top-3 of w(t)):\n" + self.mixture.summary())
 
     def _anchors(self, t: str, rec: dict) -> Dict[str, float]:
-        fixed = getattr(self.args, "fixed_anchors", None)
-        if fixed:
-            xs = [canonical_lang(x) for x in fixed if canonical_lang(x) in rec and canonical_lang(x) != t]
-            return {x: 1.0 / len(xs) for x in xs}
         return self.mixture.anchors_for(t, rec.keys())
 
     def _discover(self, n_probe: int, base: bool = True):
@@ -359,7 +345,7 @@ class NestedOTMoEObjective(AlignObjective):
             per_item = torch.zeros(B, device=dev)
             for li, l in enumerate(self.ot_layers):
                 q_t = F.softmax(tap.logits[l].float(), dim=-1).view(B, T, -1)[item_idx]  # [Na, Tt, E]
-                kappa = routing_cost(q_t, self.cost_dev[li], q_anc[l], a.micro_cost == "centered")  # [Na, Tt, Ta]
+                kappa = routing_cost(q_t, self.cost_dev[li], q_anc[l])                  # [Na, Tt, Ta]
                 with torch.no_grad():
                     plan, _ = entropic_ot(kappa.detach(), a_marg, b_marg, a.micro_eps, a.micro_iters,
                                           log_prior, a.prior_rho)

@@ -63,14 +63,11 @@ def diagonal_log_prior(mask_a: torch.Tensor, mask_b: torch.Tensor, tension: floa
     return -tension * (pos_a.unsqueeze(-1) - pos_b.unsqueeze(-2)).abs()
 
 
-def routing_cost(q_t: torch.Tensor, cost: torch.Tensor, q_a: torch.Tensor, centered: bool = True) -> torch.Tensor:
-    """q_t [N, T, E], cost C^l [E, E], q_a [N, T', E] -> token cost kappa [N, T, T'] of the micro OT.
-
-    centered: q^T C q' - 1/2 q^T C q - 1/2 q'^T C q' = 1/2 ||mu(q) - mu(q')||^2 (C = 1 - cos of the router rows),
-    0 iff the routings match. raw (v1): q^T C q', linear in q, so minimized by a one-hot routing."""
+def routing_cost(q_t: torch.Tensor, cost: torch.Tensor, q_a: torch.Tensor) -> torch.Tensor:
+    """q_t [N, T, E], cost C^l [E, E], q_a [N, T', E] -> token cost kappa [N, T, T'] of the micro OT:
+    q^T C q' - 1/2 q^T C q - 1/2 q'^T C q' = 1/2 ||mu(q) - mu(q')||^2 (C = 1 - cos of the router rows), 0 iff the
+    routings match. (q^T C q' alone is linear in q, so it would be minimized by a one-hot routing.)"""
     kappa = q_t @ cost @ q_a.transpose(1, 2)
-    if not centered:
-        return kappa
     self_t = 0.5 * ((q_t @ cost) * q_t).sum(-1)    # [N, T]
     self_a = 0.5 * ((q_a @ cost) * q_a).sum(-1)    # [N, T']
     return (kappa - self_t.unsqueeze(2) - self_a.unsqueeze(1)).clamp_min(0.0)

@@ -8,8 +8,8 @@
 Figures (PNG + PDF, project style) in <out_dir>/figures/:
   macro_anchor_weights        w_x(t): target languages x anchor languages, significant anchors S(t) ringed
   macro_language_distance     normalized routing-Wasserstein dissimilarity D, hierarchical-cluster order
-  macro_competence            eligibility signal with its threshold eta (log-PPL for anchor_rule competence, routing
-                              entropy H for the v1 rule entropy), the other signal, competence s
+  macro_competence            log-PPL (nats per English token) with the eligibility threshold eta, routing entropy H
+                              (reported only), competence s
   macro_anchor_usage          |S(t)| per target and how often each language serves as an anchor
   micro_ot_per_language       token-level routing OT to the anchor mixture, adapter off vs on, per target language
   micro_ot_per_layer          the same per MoE layer of the band M
@@ -53,9 +53,8 @@ def iso(code: str) -> str:
 def macro_figures(mix: Mixture, fig_dir: str, ppl_unit: str = None):
     plt = setup_style()
     langs = mix.languages
-    rule = (mix.config or {}).get("anchor_rule", "entropy")
-    # MacroConfig does not store the perplexity unit: take it from the run config (protocol default per rule)
-    unit = ppl_unit or (mix.config or {}).get("ppl_unit") or ("parallel" if rule == "competence" else "token")
+    # MacroConfig does not store the perplexity unit: take it from the run config (protocol default: parallel)
+    unit = ppl_unit or "parallel"
     elig = [l for l, e in zip(langs, mix.eligible) if e]
     targets = [t for t in langs if mix.weights.get(t)]
     # 1. anchor weights
@@ -67,8 +66,7 @@ def macro_figures(mix: Mixture, fig_dir: str, ppl_unit: str = None):
         for x in mix.significant.get(t, []):
             if x in elig:
                 ax.scatter(elig.index(x), i, s=60, facecolors="none", edgecolors="#ffffff", linewidths=1.8)
-    ax.set_xlabel("anchor language $x$ (eligible: " + ("log-PPL$_x \\leq \\eta$, more competent than $t$)"
-                  if rule == "competence" else "$H_x \\leq \\eta$)"))
+    ax.set_xlabel("anchor language $x$ (eligible: log-PPL$_x \\leq \\eta$, more competent than $t$)")
     ax.set_ylabel("target language $t$")
     ax.set_title("Anchor mixtures (ringed = significant set $S(t)$)")
     save(fig, os.path.join(fig_dir, "macro_anchor_weights"))
@@ -93,10 +91,8 @@ def macro_figures(mix: Mixture, fig_dir: str, ppl_unit: str = None):
 
     # 3. competence: eligibility signal (eligible / not, threshold eta), the other signal, competence
     ppl_label = "log-PPL (nats / English token)" if unit == "parallel" else f"log-PPL ({unit or 'token'})"
-    sig, other = (np.array(mix.log_ppl), np.array(mix.entropy)) if rule == "competence" else \
-        (np.array(mix.entropy), np.array(mix.log_ppl))
-    sig_label, other_label = (ppl_label, "routing entropy $H$") if rule == "competence" else \
-        ("routing entropy $H$", ppl_label)
+    sig, other = np.array(mix.log_ppl), np.array(mix.entropy)
+    sig_label, other_label = ppl_label, "routing entropy $H$"
     idx = np.argsort(sig)
     x = np.arange(len(langs))
     fig, axes = plt.subplots(3, 1, figsize=(max(10, 0.38 * len(langs)), 11), sharex=True)
@@ -108,13 +104,10 @@ def macro_figures(mix: Mixture, fig_dir: str, ppl_unit: str = None):
     axes[0].text(-0.45, mix.eta, f"$\\eta$ = {mix.eta:.3f}", va="bottom", ha="left", color=TEXT_2, fontsize=14,
                  bbox={"facecolor": "#ffffff", "edgecolor": "none", "pad": 1.5})
     axes[0].set_ylabel(sig_label)
-    if rule != "competence":
-        axes[0].set_ylim(min(H) * 0.98, max(H) * 1.01)
-    axes[0].legend(loc="upper left" if rule == "competence" else "upper right", ncol=2)
+    axes[0].legend(loc="upper left", ncol=2)
     axes[1].bar(x, other[idx], **bar_kw(NEUTRAL_DARK))
     axes[1].set_ylabel(other_label)
-    if rule == "competence":
-        axes[1].set_ylim(min(other) * 0.98, max(other) * 1.01)
+    axes[1].set_ylim(min(other) * 0.98, max(other) * 1.01)
     axes[2].bar(x, np.array(mix.competence)[idx], **bar_kw(SLOTS[0]))
     axes[2].set_ylabel("competence $s$")
     axes[2].set_xticks(x)
@@ -142,7 +135,7 @@ def macro_figures(mix: Mixture, fig_dir: str, ppl_unit: str = None):
 
 
 # ------------------------------------------------------------------------------------------- micro diagnostics
-def build_items(aset, mix, fixed, n_per_lang, seed):
+def build_items(aset, mix, n_per_lang, seed):
     by_lang = {}
     for ri, t in aset["items"]:
         by_lang.setdefault(t, []).append(ri)
@@ -153,17 +146,13 @@ def build_items(aset, mix, fixed, n_per_lang, seed):
         rng.shuffle(ris)
         for ri in ris[:n_per_lang]:
             rec = aset["records"][ri]
-            if fixed:
-                anc = {x: 1.0 / len(fixed) for x in fixed if x in rec and x != t}
-            else:
-                anc = mix.anchors_for(t, rec.keys()) if mix is not None else {ENGLISH: 1.0}
+            anc = mix.anchors_for(t, rec.keys()) if mix is not None else {ENGLISH: 1.0}
             if anc:
                 items.append((t, rec, anc))
     return items
 
 
-def run_ot(model, tok, gates, layers, cost, items, device, eps, iters, max_length, batch_size, adapter_on: bool,
-           centered: bool = True):
+def run_ot(model, tok, gates, layers, cost, items, device, eps, iters, max_length, batch_size, adapter_on: bool):
     """Mean OT value per item (weighted over its anchors) for every layer -> [N, |layers|]."""
     ctx = model.disable_adapter() if not adapter_on else _null()
     out = []
@@ -178,8 +167,7 @@ def run_ot(model, tok, gates, layers, cost, items, device, eps, iters, max_lengt
                     anc_item.append(i)
                     anc_w.append(w)
             q_a, m_a, _ = routing_probs(model, tok, gates, anc_txt, layers, device, max_length)
-            vals, _ = ot_between(q_t, m_t, q_a, m_a, torch.tensor(anc_item, device=device), cost, layers, eps, iters,
-                                  centered=centered)
+            vals, _ = ot_between(q_t, m_t, q_a, m_a, torch.tensor(anc_item, device=device), cost, layers, eps, iters)
             per = np.zeros((len(chunk), len(layers)))
             np.add.at(per, np.array(anc_item), vals * np.array(anc_w)[:, None])
             out.append(per)
@@ -194,8 +182,7 @@ class _null:
         return False
 
 
-def sample_figures(model, tok, gates, layers, cost, items, langs, plot_layer, device, eps, iters, fig_dir,
-                   centered: bool = True):
+def sample_figures(model, tok, gates, layers, cost, items, langs, plot_layer, device, eps, iters, fig_dir):
     plt = setup_style()
     li = layers.index(plot_layer)
     samples = {}
@@ -213,7 +200,7 @@ def sample_figures(model, tok, gates, layers, cost, items, langs, plot_layer, de
                 q_t, m_t, ids_t = routing_probs(model, tok, gates, [rec[t]], layers, device, 32)
                 q_a, m_a, ids_a = routing_probs(model, tok, gates, [rec[y] for y in anc], layers, device, 32)
                 vals, plans = ot_between(q_t, m_t, q_a, m_a, torch.zeros(len(anc), dtype=torch.long, device=device),
-                                         cost, layers, eps, iters, keep_plans=True, centered=centered)
+                                         cost, layers, eps, iters, keep_plans=True)
             j = list(anc).index(x)
             nt, na = int(m_t[0].sum()), int(m_a[j].sum())
             P = plans[li][j, :nt, :na].numpy()
@@ -305,12 +292,9 @@ def main(argv=None):
         with open(cfg_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
     eps, iters = float(cfg.get("micro_eps", 0.1)), int(cfg.get("micro_iters", 20))
-    fixed = cfg.get("fixed_anchors") or None
-    centered = cfg.get("micro_cost", "raw") == "centered"   # same token cost as the run (v1 runs: raw)
     mix_path = os.path.join(a.align_dir, "mixture", "mixture.json")
     mix = Mixture.load(mix_path) if os.path.exists(mix_path) else None
-    report = {"micro_eps": eps, "micro_iters": iters, "fixed_anchors": fixed,
-              "micro_cost": "centered" if centered else "raw"}
+    report = {"micro_eps": eps, "micro_iters": iters}
     if mix is not None:
         print("\n=== anchor mixtures (top-3 of w(t)) ===\n" + mix.summary(), flush=True)
         macro_figures(mix, fig_dir, cfg.get("ppl_unit"))
@@ -331,17 +315,15 @@ def main(argv=None):
     layers = [l for l in band if l in gates]
     cost = expert_cost(gates, layers, "router").to(device)
     aset = load_alignment_set(a.align_set)
-    items = build_items(aset, mix, fixed, a.n_per_lang, a.seed)
+    items = build_items(aset, mix, a.n_per_lang, a.seed)
     logger.info(f"{len(items)} items, band {layers}, eps {eps}, iters {iters}")
-    before = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, False,
-                    centered)
-    after = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, True,
-                   centered)
+    before = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, False)
+    after = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, True)
     per_lang = summary_figures(before.mean(1), after.mean(1), items, layers, fig_dir)
     summary_layers(before, after, layers, fig_dir)
     plot_layer = layers[len(layers) // 2]
     report["samples"] = sample_figures(model, tok, gates, layers, cost, items, a.sample_langs, plot_layer, device,
-                                       eps, iters, fig_dir, centered)
+                                       eps, iters, fig_dir)
     report.update({"band": layers, "plot_layer": plot_layer, "per_language": per_lang,
                    "per_layer": {int(l): {"before": float(before[:, i].mean()), "after": float(after[:, i].mean())}
                                  for i, l in enumerate(layers)},

@@ -99,8 +99,6 @@ def main(argv=None):
     add_common_align_args(parser)
     args = parse_args_with_config(parser, argv, ignore_unknown_keys=True)
     args.tasks = "none"  # alignment only: no task data in this stage
-    if method == "nested_otmoe_en" and not args.fixed_anchors:
-        args.fixed_anchors = ["eng_Latn"]
 
     args._configured_micro_batch_size = args.align_micro_batch_size   # the probe / OOM handling may lower it
     train(args, build_align_objective(method))

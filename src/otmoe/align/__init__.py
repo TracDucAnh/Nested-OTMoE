@@ -11,7 +11,6 @@ Every trained arm optimizes its own published objective on exactly the same item
     hidden_ot         Dinh et al. (EMNLP 2026): Sinkhorn OT between hidden states of the target and English,
                       plus an English-preservation term; run here BEFORE fine-tuning (the paper fine-tunes first)
     nested_otmoe      main method
-    nested_otmoe_en   ablation: Nested-OTMoE with the anchor fixed to English
 """
 
-ALIGN_METHODS = ("cpt", "afp", "sara", "router_align", "hidden_ot", "nested_otmoe", "nested_otmoe_en")
+ALIGN_METHODS = ("cpt", "afp", "sara", "router_align", "hidden_ot", "nested_otmoe")
