@@ -78,3 +78,25 @@ def test_centered_routing_cost_is_zero_iff_the_routings_match():
     expect = 0.5 * ((mu[:, :, None] - mua[:, None]) ** 2).sum(-1)
     assert torch.allclose(routing_cost(q, cosine_cost(r), qa), expect, atol=1e-5)
 
+
+
+def test_micro_plan_drops_the_sink_token_and_scales_eps():
+    from otmoe.methods.nested_otmoe.ot import drop_first_token, micro_plan
+
+    mask = torch.tensor([[1, 1, 1, 0], [0, 1, 1, 1], [1, 0, 0, 0]])       # right pad, left pad, one token
+    assert drop_first_token(mask).tolist() == [[0, 1, 1, 0], [0, 0, 1, 1], [1, 0, 0, 0]]
+    # identity-like cost: token i of the target matches token i of the anchor
+    torch.manual_seed(0)
+    kappa = (0.03 + 0.01 * (1 - torch.eye(5))).unsqueeze(0)                 # spread 0.01 << eps = 0.1
+    m = torch.ones(1, 5)
+    flat = micro_plan(kappa, m, m, 0.1, 200, "absolute", skip_first=False)
+    sharp = micro_plan(kappa, m, m, 0.05, 200, "relative", skip_first=False)
+    indep = torch.full((1, 5, 5), 1 / 25)
+    assert (flat - indep).abs().max() < 5e-3 and flat[0].diagonal().sum() < 0.25   # absolute eps: ~ a (x) b
+    assert sharp[0].diagonal().sum() > 0.95                                 # relative eps: one-to-one
+    for scale in (3.0, 300.0):                                              # invariant to the scale of the cost
+        assert torch.allclose(micro_plan(kappa * scale, m, m, 0.05, 200), micro_plan(kappa, m, m, 0.05, 200),
+                              atol=1e-5)
+    plan = micro_plan(kappa, m, m, 0.05, 200)                               # default: sink token left out
+    assert plan[0, 0].sum() == 0 and plan[0, :, 0].sum() == 0
+    assert torch.allclose(plan.sum(), torch.tensor(1.0), atol=1e-5)

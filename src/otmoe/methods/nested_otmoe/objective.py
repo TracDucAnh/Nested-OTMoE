@@ -33,7 +33,8 @@ import torch.nn.functional as F
 from otmoe.data.parallel import canonical_lang, load_nway_records, load_probe_texts, probe_texts_from_records, source_paths
 from otmoe.data.sampler import BalancedStreamPlan
 from otmoe.methods.nested_otmoe.macro import MacroConfig, Mixture, macro_stage
-from otmoe.methods.nested_otmoe.ot import diagonal_log_prior, entropic_ot, routing_cost, uniform_marginals  # noqa: F401
+from otmoe.methods.nested_otmoe.ot import (diagonal_log_prior, entropic_ot, micro_plan, routing_cost,  # noqa: F401
+                                          uniform_marginals)
 from otmoe.methods.nested_otmoe.probing import ProbeResult, expert_cost, probe_languages
 from otmoe.modeling.moe import RouterTap, compute_load_balancing_loss
 from otmoe.training.objective import AlignObjective, TrainContext, accumulate_with_oom_retry
@@ -92,8 +93,13 @@ def add_nested_otmoe_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--align_max_length", type=int, default=128)
     g.add_argument("--target_balance", action=argparse.BooleanOptionalAction, default=True,
                    help="each target language gets the same share of align items")
-    g.add_argument("--micro_eps", type=float, default=0.1)
-    g.add_argument("--micro_iters", type=int, default=20)
+    g.add_argument("--micro_eps", type=float, default=0.1,
+                   help="entropic regularization of the token plan; with --micro_eps_scale relative, a fraction "
+                        "of the mean token cost of each (target, anchor) pair")
+    g.add_argument("--micro_eps_scale", default="relative", choices=["relative", "absolute"])
+    g.add_argument("--micro_iters", type=int, default=50)
+    g.add_argument("--micro_skip_first", action=argparse.BooleanOptionalAction, default=True,
+                   help="leave the first (attention-sink) token of every sentence out of the token plan")
     g.add_argument("--prior", default="none", choices=["none", "diagonal"], help="KL prior gamma0 (fast_align-style)")
     g.add_argument("--prior_rho", type=float, default=0.0)
     g.add_argument("--prior_tension", type=float, default=4.0)
@@ -339,16 +345,14 @@ class NestedOTMoEObjective(AlignObjective):
             item_idx = torch.tensor(anc_item, device=dev)
             w = torch.tensor(anc_w, device=dev, dtype=torch.float32)
             B, T = ids.shape
-            a_marg = uniform_marginals(mask[item_idx])           # [Na, Tt]
-            b_marg = uniform_marginals(amask)                     # [Na, Ta]
             log_prior = diagonal_log_prior(mask[item_idx], amask, a.prior_tension) if a.prior == "diagonal" else None
             per_item = torch.zeros(B, device=dev)
             for li, l in enumerate(self.ot_layers):
                 q_t = F.softmax(tap.logits[l].float(), dim=-1).view(B, T, -1)[item_idx]  # [Na, Tt, E]
                 kappa = routing_cost(q_t, self.cost_dev[li], q_anc[l])                  # [Na, Tt, Ta]
                 with torch.no_grad():
-                    plan, _ = entropic_ot(kappa.detach(), a_marg, b_marg, a.micro_eps, a.micro_iters,
-                                          log_prior, a.prior_rho)
+                    plan = micro_plan(kappa.detach(), mask[item_idx], amask, a.micro_eps, a.micro_iters,
+                                      a.micro_eps_scale, a.micro_skip_first, log_prior, a.prior_rho)
                 per_anchor = (plan * kappa).sum(dim=(-2, -1))                            # [Na]
                 per_item = per_item.index_add(0, item_idx, w * per_anchor)
             ot = (torch.tensor(trust, device=dev) * per_item).mean()

@@ -58,6 +58,9 @@ def parse_args_with_config(parser: argparse.ArgumentParser, argv: Optional[List[
 # Version of the Stage-2 retrieval measurement (otmoe.represent). Finished represent jobs written under another
 # version are re-run by scripts/run_plan.py (they are not comparable: v1 = plain mean pooling + raw cosine).
 REPRESENT_PROTOCOL = "v2-skipfirst-center"
+# Token classification (UD-POS, PAN-X) of Stage 3: the word label sits on its last sub-word piece (v1: first piece,
+# which under causal attention has not seen the rest of the word). run_plan.py re-runs tagging jobs of another one.
+TOKCLS_PROTOCOL = "v2-lastpiece"
 
 # The shared alignment budget. A run trained (or partly trained) with other values is not comparable, and must not
 # be resumed under the current values either: its LR schedule and micro-batches were those of the old budget.
@@ -76,8 +79,17 @@ def _same(a, b) -> bool:
 # resume it. key -> value assumed when an older config.yaml lacks the key (None: compare only when present).
 METHOD_KEYS = {
     # a missing tau_min marks every run from before the current method (v1 anchor rule / token cost): re-run
+    # a missing micro_eps_scale / micro_skip_first marks the runs whose token plan was ~ uniform (absolute eps = 0.1,
+    # sink token included, 2026-12-25): re-run
     "nested_otmoe": {"ppl_unit": None, "beta": None, "eta_quantile": None, "tau0": None, "tau_min": 0.0,
-                     "delta": None, "max_anchors": None, "probe_samples": None},
+                     "delta": None, "max_anchors": None, "probe_samples": None, "micro_eps": None,
+                     "micro_eps_scale": "absolute", "micro_iters": None, "micro_skip_first": False},
+    # a missing afp_pooling marks the runs of the first reproduction (mean pooling, one CIF direction): re-run
+    "afp": {"afp_pooling": "mean", "afp_change_prob": 0.0},
+    # a missing hidden_ot_lambda_reg marks the runs of the first, unfaithful reproduction (no LM term, one layer,
+    # English side not frozen in the OT, detached plan; Dec 2026): re-run
+    "hidden_ot": {"hidden_ot_lm": 0.0, "hidden_ot_lambda_ot": 1.0, "hidden_ot_lambda_reg": 0.0, "hidden_ot_eps": None,
+                  "hidden_ot_iters": None, "hidden_ot_mean_layer": None},
 }
 
 

@@ -111,7 +111,7 @@ def refuse_resume_with_other_budget(args) -> None:
     if diff:
         raise RuntimeError(f"{args.output_dir} holds checkpoints trained with another budget "
                            f"({', '.join(f'{k} {u} != {w}' for k, (u, w) in sorted(diff.items()))}); resuming would "
-                           "mix two runs. Move/delete it (run_plan.py --archive_stale) and train again.")
+                           "mix two runs. Delete it (run_plan.py --purge_stale) and train again.")
 
 
 def find_resume_checkpoint(output_dir: str, resume: Optional[str]) -> Optional[str]:
@@ -159,19 +159,17 @@ def push_to_hub(ckpt_dir: str, output_dir: str, repo_id: str, private: bool, tok
 
 
 def clear_hub_repo(repo_id: str, token: Optional[str]) -> int:
-    """A FRESH run (nothing to resume) replaces whatever an earlier run pushed to its repo: delete every file in one
-    commit (the old version stays in the repo history), so no file of the old run survives next to the new ones.
-    Returns the number of files removed (0 when the repo does not exist or is empty)."""
-    from huggingface_hub import CommitOperationDelete, HfApi
+    """A FRESH run (nothing to resume) erases whatever an earlier run pushed to its repo (clean-experiment rule: an
+    old run is never kept): the repo is deleted with its history and created again empty by the first push.
+    Returns the number of files the old repo held (0 when it did not exist)."""
+    from huggingface_hub import HfApi
 
     api = HfApi(token=token)
     if not api.repo_exists(repo_id):
         return 0
-    files = [f for f in api.list_repo_files(repo_id) if f != ".gitattributes"]
-    if files:
-        api.create_commit(repo_id, [CommitOperationDelete(path_in_repo=f) for f in files],
-                          commit_message="fresh run: files of the previous run removed (kept in history)")
-    return len(files)
+    n = len([f for f in api.list_repo_files(repo_id) if f != ".gitattributes"])
+    api.delete_repo(repo_id)
+    return n
 
 
 # ------------------------------------------------------------------------------------- diagnostics
@@ -330,7 +328,17 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
     from transformers import get_linear_schedule_with_warmup
 
     fused = info.device.type == "cuda"
-    optimizer = torch.optim.AdamW(params, lr=args.learning_rate, weight_decay=args.weight_decay,
+    # an objective's own trainable tensors (e.g. Hidden-OT's layer weights) get their own groups; with none the
+    # optimizer, gradient sync and clipping are exactly those of the model's parameters
+    extra = objective.extra_param_groups() if objective is not None else []
+    groups = [{"params": params}] + [
+        {"params": g["params"], "lr": args.learning_rate * g.get("lr_scale", 1.0),
+         "weight_decay": g.get("weight_decay", args.weight_decay)} for g in extra]
+    extra_params = [p for g in extra for p in g["params"]]
+    if extra_params and info.is_distributed:
+        du.broadcast_params(extra_params)
+    all_params = params + extra_params
+    optimizer = torch.optim.AdamW(groups if extra else params, lr=args.learning_rate, weight_decay=args.weight_decay,
                                   fused=True if fused else None, foreach=None if fused else True)
     scheduler = get_linear_schedule_with_warmup(optimizer, int(sched_steps * args.warmup_ratio), sched_steps)
 
@@ -345,6 +353,8 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
         for group in optimizer.param_groups:
             group["fused"], group["foreach"] = (True if fused else None), (None if fused else True)
         scheduler.load_state_dict(state["scheduler"])
+        if objective is not None:
+            objective.load_extra_state(state.get("objective_state"))
         start_epoch, start_step, global_step = state["epoch"], state["step_in_epoch"] + 1, state["global_step"]
         if start_step >= steps_per_epoch:
             start_epoch, start_step = start_epoch + 1, 0
@@ -364,6 +374,8 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
         nonlocal prev_ckpt
         state = {"epoch": epoch, "step_in_epoch": step_in_epoch, "global_step": global_step,
                  "steps_per_epoch": steps_per_epoch, "world_size": info.world_size, "method": method}
+        if objective is not None and objective.extra_state() is not None:
+            state["objective_state"] = objective.extra_state()
         prev_ckpt = save_checkpoint(args.output_dir, model, optimizer, scheduler, state, prev_ckpt)
         plot_log(jsonl_path, os.path.join(diag_dir, "train_curves.png"))
         logger.info(f"saved {prev_ckpt}")
@@ -404,7 +416,7 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
                     metrics = runner.metrics(runner.stats.tolist())
                     do_step = metrics["n_samples"] > 0  # identical on every rank after the all-reduce
                     if do_step and info.is_distributed:
-                        du.sync_grads(params, info.world_size, average=False)
+                        du.sync_grads(all_params, info.world_size, average=False)
                 else:
                     local = objective.step(k)
                     keys = sorted(local)
@@ -412,9 +424,9 @@ def train(args: argparse.Namespace, objective: Optional[AlignObjective]) -> None
                     metrics = {key: v / info.world_size for key, v in zip(keys, sums)}
                     do_step = True
                     if info.is_distributed:
-                        du.sync_grads(params, info.world_size, average=True)
+                        du.sync_grads(all_params, info.world_size, average=True)
                 if do_step:
-                    torch.nn.utils.clip_grad_norm_(params, args.gradient_clip_norm)
+                    torch.nn.utils.clip_grad_norm_(all_params, args.gradient_clip_norm)
                     optimizer.step()
                 if not alternate or kind == "align":
                     scheduler.step()

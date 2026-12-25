@@ -120,10 +120,12 @@ cố định, và checkpoint được lưu mỗi ≈ nửa epoch để vẽ đ�
 
 Đổi ngân sách thì mọi arm phải train lại. `run_plan.py` so `config.yaml` của job align đã xong với cấu hình hiện
 tại (số epoch, LR, batch, micro-batch, độ dài, LB, tập align, seed). Job lệch và mọi job xây trên adapter của nó bị
-báo `[stale]`, và lệnh dừng lại. `--archive_stale` đổi tên chúng thành `<dir>.stale-<thời gian>` rồi chạy lại;
-`collect_and_analyze.py` bỏ qua các thư mục này. Khi job chạy lại **xong thành công**, bản `.stale-*` của nó bị
-xoá: chỉ kết quả mới ở lại (job mới hỏng thì bản cũ vẫn còn). Trên HF cũng vậy: run align mới xoá file cũ của repo
-adapter trước khi push, `collect` thay toàn bộ thư mục `<tag>/` của repo kết quả. Cùng cơ chế áp dụng cho một
+báo `[stale]`, và lệnh dừng lại. **Quy tắc thí nghiệm sạch: một khi đã quyết định chạy lại thì kết quả của lượt
+cũ bị xoá sổ hoàn toàn, không lưu trữ.** `--purge_stale` (tên cũ `--archive_stale`) xoá ngay, trước khi chạy lại:
+thư mục local của các job đó (và mọi bản `.stale-*` còn sót), repo adapter trên HF của các job align đó (cả lịch
+sử), file raw của chúng cùng mọi bảng/hình tổng hợp của `<tag>/` trong repo kết quả, rồi squash lịch sử repo kết
+quả. `collect` của stage sau dựng lại bảng/hình từ những gì còn lại. Run align mới (không resume) cũng xoá hẳn repo
+adapter cũ trước khi push. Cùng cơ chế áp dụng cho một
 phiên bản phương pháp khác (`METHOD_KEYS`, ví dụ cách chọn anchor của Nested-OTMoE) và cho phép đo Stage 2 khác
 (`REPRESENT_PROTOCOL`).
 
@@ -146,12 +148,12 @@ kiểm soát "chỉ cần thấy thêm văn bản đa ngữ".
 |---|---|---|---|---|
 | `none` | — | tham chiếu | Không align | Mọi Δ được tính so với arm này |
 | `cpt` | — | tham chiếu | LM trên câu đích của tập chung + λ_LB·LB | Kiểm soát hiệu ứng "thêm dữ liệu đa ngữ" |
-| `afp` | Li et al. (NAACL 2024), *Align after Pre-train* | train | MCL: InfoNCE ở layer đầu tiên sau embedding, mean-pool, cosine, τ = 0.05, **127 negative/anchor** (in-batch + queue kiểu MoCo các key câu đích gần nhất, detach, mask bản dịch cùng bản ghi); CIF: ngữ cảnh English + "Answer in ⟨lang⟩:" → câu đích, loss trên token đáp án; L = L_MCL + 1.5·L_CIF (+ λ_LB·LB) | Bài gốc trộn thêm dữ liệu instruction; ở đây CIF dựng từ chính tập song song chung (p_src = 0) |
+| `afp` | Li et al. (NAACL 2024), *Align after Pre-train*; code `chongli17/CrossLingualAlignment` | train | MCL: InfoNCE một chiều English → đích ở layer đầu tiên sau embedding, câu = **token cuối** (`POOLER="last-1"` của script công bố), cosine, τ = 0.05, **127 negative/anchor** (in-batch + queue kiểu MoCo, detach, mask bản dịch cùng bản ghi); CIF: `"<câu nguồn> Answer in <ngôn ngữ>: <câu đáp>"` (định dạng CIF_NOIN của code), loss chỉ trên câu đáp, hướng đảo (nguồn = đích, đáp = English) với xác suất 0.5 (`change_probability`); L = L_MCL + 1.5·L_CIF (+ λ_LB·LB) | Không có dữ liệu instruction: "instruction" của CIF là chính câu song song, nên nhánh cùng ngôn ngữ (p_src) không dùng. LoRA + ngân sách chung (§11 mục 2) |
 | `sara` | SARA (Findings ACL 2026) | train | Prior routing tiếng Anh = phân phối softmax dày, trung bình theo token, tính offline từ mô hình đông lạnh; JS(prior_en ‖ routing_t) trên middle band; L = LM + λ_LB·LB + λ_JS·JS | λ_JS = **1.5** (§4.3 của bài) |
 | `router_align` | Bandarkar et al. (arXiv 2610.01921, 2026), *Cross-Lingual Alignment for Decoder-Only Models using MoE Routers*; code `lucasbandarkar/xl_moe_alignment` | train | L = LM(câu đích) + 200·α·mean_{l∈M} KL(p̄_en,l ‖ p̄_t,l); p̄ = trung bình theo token (bỏ padding) của softmax dày trên logit router, chuẩn hoá lại; gradient qua cả hai câu; + λ_LB·LB | Đúng hàm mục tiêu của code công bố (đường non-packed, `tests/test_router_align.py` so khớp loss và gradient). α = 0.1 và M = layer 7–19 (1-indexed) là cấu hình công bố cho Marco-Nano; backbone khác dùng dải tỉ lệ theo độ sâu (32 layer → 7–21, 0-indexed) |
-| `hidden_ot` | Dinh et al. (2026) | train | OT entropic (Sinkhorn, ε = 0.05, 50 vòng, plan không gradient) giữa token đích và token English ở hidden state layer giữa, chi phí 1 − cos; + MSE giữ biểu diễn English so với mô hình đông lạnh; + λ_LB·LB | **Đảo thứ tự stage**: bài gốc fine-tune trước rồi align sau; ở đây align trước rồi fine-tune, để khớp protocol chung |
-| `router_steering` | Bandarkar et al. (ICLR 2026), *Multilingual Routing in Mixture-of-Experts* | inference | Tìm expert đặc thù task (tần suất kích hoạt trên prompt task tiếng Anh trừ câu English tổng quát của tập chung); soft steering trên middle band | Không huấn luyện. Lưới {τ ∈ 0.1, 0.2} × {λ ∈ 0.5, 1.0} |
-| `incline` | Wang et al. (ACL 2025), *INCLINE* | inference | W_l theo bình phương tối thiểu trên hidden state token cuối của 500 cặp song song/ngôn ngữ (lấy từ tập chung); h ← h + α·W_l h ở token cuối, mọi layer | Không huấn luyện. Lưới α ∈ {0.1, 0.25, 0.5, 1.0}. Chỉ áp dụng cho task cấp câu (XNLI, PAWS-X) và zero-shot; với POS/NER/QA thì N/A |
+| `hidden_ot` | Dinh et al. (EMNLP 2026); code `TracDucAnh/Multilingual-Optimal-Transport` (`optimal_transport/Llama3-8B-OT-eng-reg.py`) | train | L = L_LM(câu đích) + 10·L_OT + 50·L_Reg (+ λ_LB·LB cho MoE). Layer [L/4, 3L/4), gộp bằng trọng số softmax học được (LR ×10, không weight decay), dùng chung cho OT và Reg. 3 forward: English với adapter tắt (mỏ neo đông lạnh), English với adapter bật, đích với adapter bật. L_OT: chi phí clamp(1 − cos(h_đích, h_en đông lạnh), 0, 2), cặp padding chi phí 2, marginal đều trên độ dài có padding, Sinkhorn ε = 0.1, 100 vòng, **plan có gradient**, giá trị Σ C·T trên cặp hợp lệ, trung bình theo batch. L_Reg: Σ_chiều (h_en,LoRA − h_en,đông lạnh)², trung bình trên token hợp lệ | Khớp code công bố (`tests/test_align_speed.py::test_hidden_ot_matches_the_released_code` so loss và gradient với các hàm chép nguyên văn). **Đảo thứ tự stage** (bài gốc fine-tune trước rồi align); LoRA và ngân sách chung (§11 mục 1) |
+| `router_steering` | Bandarkar et al. (ICLR 2026), *Multilingual Routing in Mixture-of-Experts* (không công bố code) | inference | Δ = tần suất vào top-k trên prompt task tiếng Anh − trên câu English tổng quát của tập chung; expert có Δ > τ ở middle band được steer: soft z ← z + λ·std(z), hard z ← max(z) + ε | Không huấn luyện. Lưới đúng §4 của bài: τ ∈ {0.25, 0.3, 0.4, 0.5} × {soft λ = 0.5, hard} (8 cấu hình). Nếu không τ nào chọn được expert (Δ của backbone nhỏ), dùng cùng 4 τ tỉ lệ theo max Δ, có gắn cờ |
+| `incline` | Wang et al. (ACL 2025), *INCLINE*; code `weixuan-wang123/INCLINE` | inference | W_l = lstsq thuần (không bias, không ridge; nghiệm chuẩn nhỏ nhất khi thiếu hạng) trên hidden state token cuối của 500 cặp song song/ngôn ngữ (lấy từ tập chung); h ← h + α·W_l h ở token cuối, mọi layer (biến thể hidden state, tốt nhất ở Bảng 3 của bài) | Không huấn luyện. Lưới α ∈ [−1, 1] bước 0,1 (21 giá trị, như code công bố; α = 0 = không can thiệp). Chỉ áp dụng cho task cấp câu (XNLI, PAWS-X) và zero-shot; với POS/NER/QA thì N/A |
 | **`nested_otmoe`** | **phương pháp chính** | train | OT hai tầng: hỗn hợp anchor theo từng ngôn ngữ đích trong không gian routing (macro OT) + OT routing cấp token trên bản ghi N-way (micro OT) + LM + λ_LB·LB. **Chọn anchor**: competence = log-PPL của cùng nội dung FLORES tính theo nats trên mỗi token tiếng Anh (`ppl_unit: parallel`), không dùng entropy routing; 25% ngôn ngữ kém nhất không được dạy; thầy phải giỏi hơn trò; tối đa 4 anchor; τ(t) có sàn 0,1. Chi phí token: ½‖μ(q) − μ(q̄)‖², bằng 0 khi routing đích khớp routing anchor | Dùng tập chung, middle band mặc định. Lý do đổi: §11 mục 14 |
 
 **Đã xem xét nhưng loại** (ghi trong phần Related Work):
@@ -164,7 +166,10 @@ kiểm soát "chỉ cần thấy thêm văn bản đa ngữ".
 
 Chọn siêu tham số: arm có huấn luyện dùng giá trị mặc định của bài gốc, không tinh chỉnh trên dữ liệu đánh giá.
 Arm inference-time được chọn **một lần** trên dev của ngôn ngữ đích, vì bài gốc của chúng làm vậy. Đây là lợi
-thế nhỏ dành cho baseline, nên kết luận về phương pháp chính chỉ thận trọng hơn.
+thế nhỏ dành cho baseline, nên kết luận về phương pháp chính chỉ thận trọng hơn. Mỗi arm dùng **đúng lưới của bài
+gốc**, nên hai lưới không bằng nhau (8 và 21 cấu hình); quy tắc cũ "lưới bằng nhau" bị bỏ vì nó buộc phải dùng
+giá trị không có trong bài. `selected.json` ghi `grid_version`; lựa chọn từ lưới khác bị `run_plan.py` đánh dấu
+`[stale]` cùng mọi job dùng nó.
 
 ---
 
@@ -335,17 +340,27 @@ qua phân tích near/far và so với các baseline chỉ dùng English.) Không
 
 ## 11. Các sai khác so với bài gốc (ghi vào bài)
 
-1. **Dinh et al.**: đảo thứ tự stage (align → fine-tune thay vì fine-tune → align).
-2. **AFP**: CIF dựng từ tập song song chung (không có dữ liệu instruction, nên không có p_src = 0.5 như bài gốc);
-   LoRA + ngân sách chung thay vì full FT 10k bước, LR 1e-5.
+1. **Dinh et al. (Hidden-OT)**. Nguồn: code và README chính thức (`TracDucAnh/Multilingual-Optimal-Transport`,
+   `optimal_transport/Llama3-8B-OT-eng-reg.py`); toàn văn bài chưa công khai (PDF ACL 2026.emnlp-main.933 là
+   bài khác, CAROT). Hàm mục tiêu, layer, trọng số layer, Sinkhorn, padding và trọng số loss giữ đúng code.
+   Khác:
+   - đảo thứ tự stage (align → fine-tune thay vì fine-tune → align);
+   - LoRA và ngân sách chung (code gốc: LoRA q, k, v, o của các layer được align, LR 2e-5, batch 128);
+   - thêm λ_LB·LB chung của mọi arm, tránh sụp expert trên MoE.
+   - Bản cài đặt trước 25/12/2026 sai so với code gốc (không có L_LM, chỉ một layer giữa, plan không gradient, ε = 0,05 với 50 vòng, trọng số loss khác)
+     và đã bị xoá cùng mọi kết quả.
+2. **AFP**: CIF dựng từ tập song song chung. Không có dữ liệu instruction, nên nhánh cùng ngôn ngữ
+   (`cross_probability`/p_src = 0.5 của code) không dùng; nhánh đảo hướng (`change_probability` = 0.5) giữ
+   nguyên. LoRA + ngân sách chung thay vì full FT 10k bước, LR 1e-5.
+   - Bản cài đặt trước 25/12/2026 sai so với script công bố (mean-pool, CIF một hướng, định dạng prompt khác) và
+     đã bị xoá cùng mọi kết quả.
    - Negative của MCL: bài gốc dùng batch 128, và code (`chongli17/CrossLingualAlignment`, `cl_forward`)
      all-gather embedding qua 8 GPU, nên mỗi anchor có 127 negative. Micro-batch của protocol là 32, nên phần
      thiếu được lấy từ một queue FIFO kiểu MoCo chứa key câu đích của các micro-batch gần nhất (detach, cũ nhất
      ≈ 2 bước optimizer, nên không cần momentum encoder). Key trong batch vẫn có gradient như AFP. Key cùng bản
      ghi English (bản dịch của query sang ngôn ngữ khác) hoặc cùng câu đích bị mask. Micro-batch giảm do OOM thì
      queue dài ra, tổng vẫn 127. Sau resume, queue rỗng trong vài micro-batch đầu.
-   - Pooling: mean-pool. Bài gốc cho phép mean hoặc last token (App. B.1: cả hai tốt như nhau); code ví dụ dùng
-     last token.
+   - Pooling: token cuối, như script công bố (`POOLER="last-1"`; App. B.1 của bài: mean và last tốt như nhau).
 3. **SARA**: λ_JS = 1.5 như bài gốc (§4.3). Khác ở chỗ: LoRA thay vì full FT, ngân sách chung (3 epoch) thay vì
    2 epoch, và dữ liệu song song chung thay vì MMLU-ProX/GSM8K dịch.
 4. *(bỏ)* MidAlign không còn trong pool: bài gốc xen kẽ bước task và bước align trong lúc fine-tune, không tách
@@ -363,6 +378,9 @@ qua phân tích near/far và so với các baseline chỉ dùng English.) Không
    - Thêm số hạng λ_LB·LB chung của mọi arm; code gốc không có số hạng này.
 9. **INCLINE / Router Steering**: dữ liệu song song và câu English tổng quát lấy từ tập align chung (không dùng
    tập riêng của bài gốc). Prompt task của Router Steering lấy từ split train/validation, không bao giờ từ test.
+   - INCLINE theo **bài** (hidden state token cuối, Eq. 2–4). Code công bố dùng output MLP, fit trên trung bình
+     theo token với nửa số câu ghép `src + ' ' + en`; biến thể đó không phải cấu hình chính của bài.
+   - Lưới chọn đúng của từng bài (§4); bản trước 25/12/2026 dùng lưới tự đặt (τ {0,1; 0,2}, α {0,1…1}) và ridge.
 10. **Nested-OTMoE**: 200 câu dò mỗi ngôn ngữ lấy từ các bản ghi FLORES **của tập align chung** (cấu hình cũ đọc
    thẳng FLORES trên đĩa, có thể ra ngoài tập chung).
 11. **Bộ nhớ**: arm nào cần gradient checkpointing để vừa GPU 80 GB thì bật cho arm đó (ghi trong
@@ -431,6 +449,24 @@ qua phân tích near/far và so với các baseline chỉ dùng English.) Không
    đánh dấu `[stale]` và chạy lại; trainer từ chối resume nó. Một run align mới (không resume) xoá file cũ trong
    repo adapter trên HF trước khi push.
 
+15. **Kiểm tra lại mọi baseline với bài và code gốc (25/12/2026)**:
+   - SARA (`iMoriton/sara`, `modeling_qwen3_moe_with_js.py`): prior theo English song song tính offline, JS trên
+     dải layer thung lũng divergence (Granite: 10–20, khớp đồ thị D_HJS của mô hình gốc), loss = CE + LB + 1,5·JS.
+     Đúng; giữ kết quả.
+   - Router-Align: khớp `contrastive_loss_fn` của code công bố (test so loss và gradient). Đúng; giữ kết quả.
+   - CPT: tham chiếu của protocol. Giữ.
+   - Hidden-OT, AFP: sai, đã viết lại theo code gốc, chạy lại từ đầu (mục 1, 2).
+   - Router Steering, INCLINE: cơ chế đúng, lưới và fit sửa theo bài (mục 9); chưa chạy trên server.
+16. **Nested-OTMoE: micro OT có ε tương đối và bỏ token sink (25/12/2026)**. Với ε tuyệt đối 0,1 và κ có trung vị
+   ≈ 0,02 (độ lệch theo hàng ≈ 0,01), ε lớn gấp ≈ 5 lần khoảng cách cần phân biệt, nên plan gần như đều: entropy
+   theo hàng 0,994 (chuẩn hoá), KL so với a⊗b chỉ 0,022 (Granite-3.1-3B gốc, Modal `modal_runs/diag_micro.py`).
+   Token đầu câu (attention sink) cũng giữ một phần khối lượng của marginal. Bản mới: ε_n = 0,1 × trung bình κ
+   trên các cặp hợp lệ của từng mẫu, bỏ token đầu khỏi marginal, 50 vòng Sinkhorn. Kết quả: entropy 0,65, KL 1,31,
+   sai số marginal 0,001 (ε tương đối 0,05: entropy 0,49; 0,2: 0,80). Run cũ bị xoá và chạy lại.
+17. **UD-POS / PAN-X: nhãn ở sub-token cuối (`TOKCLS_PROTOCOL = v2-lastpiece`)**. Với causal attention, sub-token
+   đầu của một từ chưa thấy phần còn lại của từ; PAN-X dev tiếng Anh của arm `none` chỉ đạt F1 50,9. Nhãn (và
+   word id khi chấm) giờ đặt ở sub-token cuối. Mọi job ft/ftint của udpos/panx theo bản cũ là `[stale]` và chạy lại.
+
 ## 12. Tài liệu tham khảo
 
 - Hu et al., 2020. XTREME. ICML. https://huggingface.co/datasets/google/xtreme ; script fine-tune: https://github.com/google-research/xtreme/tree/master/scripts
@@ -441,12 +477,13 @@ qua phân tích near/far và so với các baseline chỉ dùng English.) Không
 - Xiao et al., 2024. Efficient Streaming Language Models with Attention Sinks. ICLR.
 - Libovický et al., 2020. On the Language Neutrality of Pre-trained Multilingual Representations. Findings of EMNLP.
 - Mielke et al., 2019. What Kind of Language Is Hard to Language-Model? ACL.
+- Dinh et al., 2026. Hidden-OT. EMNLP. Code https://github.com/TracDucAnh/Multilingual-Optimal-Transport
 - Li et al., 2024. Align after Pre-train (AFP). NAACL. https://aclanthology.org/2024.naacl-long.445/ ; code https://github.com/chongli17/CrossLingualAlignment
-- Wang et al., 2025. INCLINE. ACL. https://aclanthology.org/2025.acl-long.270/
+- Wang et al., 2025. INCLINE. ACL. https://aclanthology.org/2025.acl-long.270/ ; code https://github.com/weixuan-wang123/INCLINE
 - Liu & Niehues, 2025. MidAlign. ACL.
 - Bandarkar et al., 2026. Multilingual Routing in Mixture-of-Experts. ICLR. https://arxiv.org/abs/2510.04694
 - Bandarkar et al., 2026. Cross-Lingual Alignment for Decoder-Only Models using MoE Routers. arXiv 2610.01921.
-- SARA, 2026. Findings of ACL. https://arxiv.org/abs/2606.25821
+- SARA, 2026. Findings of ACL. https://arxiv.org/abs/2606.25821 ; code https://github.com/iMoriton/sara
 - RA-MoE, 2026 (loại). https://arxiv.org/abs/2605.28306
 - Belebele (loại, dựng trên FLORES). https://aclanthology.org/2024.acl-long.44/
 - MEXA (loại, dựng trên FLORES). https://aclanthology.org/2025.findings-acl.1385/

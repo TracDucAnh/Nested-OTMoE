@@ -71,3 +71,35 @@ def routing_cost(q_t: torch.Tensor, cost: torch.Tensor, q_a: torch.Tensor) -> to
     self_t = 0.5 * ((q_t @ cost) * q_t).sum(-1)    # [N, T]
     self_a = 0.5 * ((q_a @ cost) * q_a).sum(-1)    # [N, T']
     return (kappa - self_t.unsqueeze(2) - self_a.unsqueeze(1)).clamp_min(0.0)
+
+
+def drop_first_token(mask: torch.Tensor) -> torch.Tensor:
+    """mask [..., n] -> the same mask without its first valid position (the attention-sink token; any padding
+    side). A text of one token keeps it."""
+    m = mask.float()
+    first = torch.nn.functional.one_hot(m.argmax(dim=-1), m.shape[-1]).to(m.dtype)
+    return torch.where((m.sum(-1, keepdim=True) > 1), m - first * m, m)
+
+
+def micro_plan(kappa: torch.Tensor, mask_t: torch.Tensor, mask_a: torch.Tensor, eps: float, n_iters: int,
+               eps_scale: str = "relative", skip_first: bool = True, log_prior: Optional[torch.Tensor] = None,
+               rho: float = 0.0) -> torch.Tensor:
+    """Transport plan of the micro OT (no gradient), kappa [N, Tt, Ta], masks [N, Tt] / [N, Ta].
+
+    skip_first: the first token of each sentence (the attention sink, whose routing is the same in every language)
+    gets no mass, so it neither takes part in the plan nor in <plan, kappa>.
+    eps_scale: "relative" -> eps_n = eps * mean of kappa_n over its valid token pairs, so the plan's sharpness does
+    not depend on the scale of the routing cost (with eps far above the spread of kappa the plan is ~ a (x) b and
+    the loss only pulls every token towards the anchor's mean routing); "absolute" -> eps as given."""
+    if skip_first:
+        mask_t, mask_a = drop_first_token(mask_t), drop_first_token(mask_a)
+    a, b = uniform_marginals(mask_t), uniform_marginals(mask_a)
+    e = eps
+    if eps_scale == "relative":
+        valid = (a.unsqueeze(-1) > 0) & (b.unsqueeze(-2) > 0)
+        mean = (kappa * valid).sum(dim=(-2, -1)) / valid.sum(dim=(-2, -1)).clamp_min(1)
+        e = (eps * mean).clamp_min(1e-6).view(-1, *([1] * (kappa.dim() - 1)))
+    elif eps_scale != "absolute":
+        raise ValueError(f"eps_scale must be relative or absolute, got {eps_scale!r}")
+    plan, _ = entropic_ot(kappa, a, b, e, n_iters, log_prior, rho)
+    return plan

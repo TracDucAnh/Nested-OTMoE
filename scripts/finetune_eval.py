@@ -30,6 +30,7 @@ import torch  # noqa: E402
 import yaml  # noqa: E402
 
 from otmoe.align.data import load_alignment_set  # noqa: E402
+from otmoe.config import TOKCLS_PROTOCOL  # noqa: E402
 from otmoe.interventions import (INCLINE_GRID, STEERING_GRID, generic_english, load_selected, steering_grid,  # noqa: E402
                                  parallel_pairs, save_selected, steering_args)
 from otmoe.interventions.incline import Incline  # noqa: E402
@@ -205,11 +206,11 @@ def main(argv=None):
             if not src:
                 incline.alpha = 0.0
                 return False
-            if getattr(incline, "_fitted_for", None) != lang:
-                incline.alpha = 0.0
+            incline.alpha = 0.0
+            if lang not in state.setdefault("W", {}):       # one fit per language, shared by the whole grid
                 incline.fit(get_decoder(lm), tok, src, tgt, device)
-                incline._fitted_for = lang
-            incline.alpha = conf["alpha"]
+                state["W"][lang] = incline.W
+            incline.W, incline.alpha = state["W"][lang], conf["alpha"]
             return True
         return True
 
@@ -236,6 +237,7 @@ def main(argv=None):
 
     # ------------------------------------------------------------------------------ evaluation
     results = {"task": a.task, "model": a.model, "init_adapter": a.init_adapter, "seed": a.seed,
+               **({"tokcls_protocol": TOKCLS_PROTOCOL} if spec.kind == "tokcls" else {}),
                "batch": {k: cfg.get(k) for k in ("batch_size", "micro_batch_size", "eval_batch_size", "lr")},
                "intervention": a.intervention, "intervention_config": conf, "train_log": log, "tests": {}}
     en_units, en_sum = eval_lang(spec.train, "dev", "en", cfg.get("dev_max"))

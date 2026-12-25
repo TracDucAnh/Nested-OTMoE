@@ -8,6 +8,7 @@
 #   modal run modal_runs/app.py::diag                 # Stage-2 retrieval measurement on the base model
 #   modal run modal_runs/app.py::diag --n 200 --langs de,fr,ar --tag smoke   # a few minutes
 #   modal run modal_runs/app.py::anchors              # Nested-OTMoE anchor mixture (FLORES-200)
+#   modal run modal_runs/app.py::micro                # sharpness of the micro-OT token plan per eps (after ::anchors)
 #
 # Output: results/modal_diag/<tag>.json on this machine (and /vol/diag/<tag>.json).
 # Only public data is used (base model, XTREME Tatoeba, FLORES-200 public tarball): no HF token is sent to Modal, `.env` is not uploaded.
@@ -65,6 +66,30 @@ def diag_anchors_remote(n_probe: int = 200) -> str:
         VOL.commit()
     return json.dumps({name: Path(out, name).read_text()
                        for name in ("summary.json", "mixture.json")})
+
+
+@app.function(**GPU, timeout=30 * 60)
+def diag_micro_remote(n: int = 48, mixture: str = "") -> str:
+    out = "/vol/diag/micro.json"
+    if mixture:                                   # the local results/modal_diag/anchors/mixture.json
+        Path("/vol/diag/anchors").mkdir(parents=True, exist_ok=True)
+        Path("/vol/diag/anchors/mixture.json").write_text(mixture)
+    try:
+        subprocess.run(["python", "modal_runs/diag_micro.py", "--out", out, "--n", str(n)], cwd="/root/project",
+                       check=True)
+    finally:
+        VOL.commit()
+    return Path(out).read_text()
+
+
+@app.local_entrypoint()
+def micro(n: int = 48):
+    """Sharpness of the Nested-OTMoE token plan per eps setting (base model, anchors of ::anchors)."""
+    dst = PROJECT / "results" / "modal_diag" / "micro.json"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    mix = PROJECT / "results" / "modal_diag" / "anchors" / "mixture.json"
+    dst.write_text(diag_micro_remote.remote(n=n, mixture=mix.read_text() if mix.exists() else ""))
+    print(f"saved {dst}")
 
 
 @app.function(cpu=4, memory=16 * 1024, volumes={"/vol": VOL}, timeout=20 * 60)

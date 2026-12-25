@@ -152,7 +152,8 @@ def build_items(aset, mix, n_per_lang, seed):
     return items
 
 
-def run_ot(model, tok, gates, layers, cost, items, device, eps, iters, max_length, batch_size, adapter_on: bool):
+def run_ot(model, tok, gates, layers, cost, items, device, eps, iters, max_length, batch_size, adapter_on: bool,
+           ot_kw=None):
     """Mean OT value per item (weighted over its anchors) for every layer -> [N, |layers|]."""
     ctx = model.disable_adapter() if not adapter_on else _null()
     out = []
@@ -167,7 +168,8 @@ def run_ot(model, tok, gates, layers, cost, items, device, eps, iters, max_lengt
                     anc_item.append(i)
                     anc_w.append(w)
             q_a, m_a, _ = routing_probs(model, tok, gates, anc_txt, layers, device, max_length)
-            vals, _ = ot_between(q_t, m_t, q_a, m_a, torch.tensor(anc_item, device=device), cost, layers, eps, iters)
+            vals, _ = ot_between(q_t, m_t, q_a, m_a, torch.tensor(anc_item, device=device), cost, layers, eps, iters,
+                                 **(ot_kw or {}))
             per = np.zeros((len(chunk), len(layers)))
             np.add.at(per, np.array(anc_item), vals * np.array(anc_w)[:, None])
             out.append(per)
@@ -182,7 +184,7 @@ class _null:
         return False
 
 
-def sample_figures(model, tok, gates, layers, cost, items, langs, plot_layer, device, eps, iters, fig_dir):
+def sample_figures(model, tok, gates, layers, cost, items, langs, plot_layer, device, eps, iters, fig_dir, ot_kw=None):
     plt = setup_style()
     li = layers.index(plot_layer)
     samples = {}
@@ -200,7 +202,7 @@ def sample_figures(model, tok, gates, layers, cost, items, langs, plot_layer, de
                 q_t, m_t, ids_t = routing_probs(model, tok, gates, [rec[t]], layers, device, 32)
                 q_a, m_a, ids_a = routing_probs(model, tok, gates, [rec[y] for y in anc], layers, device, 32)
                 vals, plans = ot_between(q_t, m_t, q_a, m_a, torch.zeros(len(anc), dtype=torch.long, device=device),
-                                         cost, layers, eps, iters, keep_plans=True)
+                                         cost, layers, eps, iters, keep_plans=True, **(ot_kw or {}))
             j = list(anc).index(x)
             nt, na = int(m_t[0].sum()), int(m_a[j].sum())
             P = plans[li][j, :nt, :na].numpy()
@@ -291,10 +293,13 @@ def main(argv=None):
     if os.path.exists(cfg_path):
         with open(cfg_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
-    eps, iters = float(cfg.get("micro_eps", 0.1)), int(cfg.get("micro_iters", 20))
+    # the run's own micro-OT settings; a config without them is from before the relative eps / sink rule
+    eps, iters = float(cfg.get("micro_eps", 0.1)), int(cfg.get("micro_iters", 50))
+    ot_kw = {"eps_scale": cfg.get("micro_eps_scale", "absolute" if cfg else "relative"),
+             "skip_first": bool(cfg.get("micro_skip_first", not cfg))}
     mix_path = os.path.join(a.align_dir, "mixture", "mixture.json")
     mix = Mixture.load(mix_path) if os.path.exists(mix_path) else None
-    report = {"micro_eps": eps, "micro_iters": iters}
+    report = {"micro_eps": eps, "micro_iters": iters, **{f"micro_{k}": v for k, v in ot_kw.items()}}
     if mix is not None:
         print("\n=== anchor mixtures (top-3 of w(t)) ===\n" + mix.summary(), flush=True)
         macro_figures(mix, fig_dir, cfg.get("ppl_unit"))
@@ -317,13 +322,13 @@ def main(argv=None):
     aset = load_alignment_set(a.align_set)
     items = build_items(aset, mix, a.n_per_lang, a.seed)
     logger.info(f"{len(items)} items, band {layers}, eps {eps}, iters {iters}")
-    before = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, False)
-    after = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, True)
+    before = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, False, ot_kw)
+    after = run_ot(model, tok, gates, layers, cost, items, device, eps, iters, a.max_length, a.batch_size, True, ot_kw)
     per_lang = summary_figures(before.mean(1), after.mean(1), items, layers, fig_dir)
     summary_layers(before, after, layers, fig_dir)
     plot_layer = layers[len(layers) // 2]
     report["samples"] = sample_figures(model, tok, gates, layers, cost, items, a.sample_langs, plot_layer, device,
-                                       eps, iters, fig_dir)
+                                       eps, iters, fig_dir, ot_kw)
     report.update({"band": layers, "plot_layer": plot_layer, "per_language": per_lang,
                    "per_layer": {int(l): {"before": float(before[:, i].mean()), "after": float(after[:, i].mean())}
                                  for i, l in enumerate(layers)},

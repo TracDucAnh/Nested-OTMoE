@@ -43,6 +43,8 @@ def main(argv=None):
     p.add_argument("--out_dir", required=True)
     p.add_argument("--datasets", nargs="+", default=["tatoeba", "bucc"])
     p.add_argument("--max_pairs", type=int, default=1000, help="per language (Tatoeba has <=1000)")
+    p.add_argument("--langs", nargs="*", default=None,
+                   help="only these test languages (quick pilot checks; the protocol uses all of them)")
     p.add_argument("--layer", type=int, default=None, help="primary layer index into hidden_states; default L//2")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--max_length", type=int, default=128)
@@ -74,6 +76,8 @@ def main(argv=None):
     for ds in a.datasets:
         res["retrieval"][ds] = {}
         for lang in test_languages(a.data_dir, ds):
+            if a.langs and lang not in a.langs:
+                continue
             rows = read_jsonl(split_path(a.data_dir, ds, "test", lang), a.max_pairs)
             route = ds == "tatoeba"
             px, rx = encode(lm, tok, [r["src"] for r in rows], device, a.batch_size, a.max_length, route)

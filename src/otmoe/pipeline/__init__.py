@@ -316,10 +316,44 @@ def represent_outdated(job: Job) -> Optional[str]:
     return None if used == REPRESENT_PROTOCOL else f"retrieval protocol {used} != {REPRESENT_PROTOCOL}"
 
 
+TOKCLS_TASKS = ("udpos", "panx")
+
+
+def tokcls_outdated(job: Job) -> Optional[str]:
+    """Reason why a finished UD-POS / PAN-X job (fine-tuning or intervention) was labelled under another
+    token-classification protocol, else None."""
+    from otmoe.config import TOKCLS_PROTOCOL
+
+    parts = job.id.split("/")
+    path = os.path.join(job.out_dir, "results.json")
+    if (job.kind not in ("ft", "ftint") or len(parts) < 3 or parts[2] not in TOKCLS_TASKS or not job.is_done()
+            or not os.path.exists(path)):
+        return None
+    with open(path, encoding="utf-8") as f:
+        res = json.load(f)
+    if res.get("not_applicable"):
+        return None
+    used = res.get("tokcls_protocol", "v1-firstpiece")
+    return None if used == TOKCLS_PROTOCOL else f"token-classification protocol {used} != {TOKCLS_PROTOCOL}"
+
+
+def selection_outdated(job: Job) -> Optional[str]:
+    """Reason why a finished select / zsselect job searched another grid than the current paper grids, else None."""
+    from otmoe.interventions import SELECTION_GRID_VERSION
+
+    path = os.path.join(job.out_dir, "selected.json")
+    if job.kind not in ("select", "zsselect") or not job.is_done() or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        used = json.load(f).get("grid_version", "v1-equal-size")
+    return None if used == SELECTION_GRID_VERSION else f"selection grid {used} != {SELECTION_GRID_VERSION}"
+
+
 def stale_jobs(jobs: Dict[str, Job]) -> Dict[str, str]:
     """Finished jobs that are not comparable with the current plan: align jobs with another budget, every finished
-    job that (transitively) uses their adapter, and represent jobs measured under another retrieval protocol.
-    -> {job id: reason}"""
+    job that (transitively) uses their adapter, represent jobs measured under another retrieval protocol and
+    UD-POS / PAN-X jobs labelled under another token-classification protocol, intervention selections made on
+    another grid. -> {job id: reason}"""
     stale = {}
     for j, job in jobs.items():
         mm = budget_mismatch(job)     # finished or partly trained
@@ -327,6 +361,10 @@ def stale_jobs(jobs: Dict[str, Job]) -> Dict[str, str]:
             stale[j] = ", ".join(f"{k} {u} != {w}" for k, (u, w) in sorted(mm.items()))
         elif represent_outdated(job):
             stale[j] = represent_outdated(job)
+        elif tokcls_outdated(job):
+            stale[j] = tokcls_outdated(job)
+        elif selection_outdated(job):
+            stale[j] = selection_outdated(job)
     changed = True
     while changed:
         changed = False
@@ -452,6 +490,56 @@ def running_elsewhere(job: Job) -> bool:
     if rec.get("host") == socket.gethostname():
         return _alive(int(rec.get("pid", -1)))
     return age < STALE_S
+
+
+def _cmd_value(cmd: List[str], flag: str) -> Optional[str]:
+    return cmd[cmd.index(flag) + 1] if flag in cmd and cmd.index(flag) + 1 < len(cmd) else None
+
+
+def purge_stale(jobs: Dict[str, Job], stale: Dict[str, str], results_repo: Optional[str] = None,
+                tag: Optional[str] = None, hf_token: Optional[str] = None, print_fn=print) -> List[str]:
+    """Clean-experiment rule: once a job is decided to run again, every result of its old run is erased, not
+    archived. Removes, for each stale job: its out_dir (and any old <out_dir>.stale-* archive); for stale align
+    jobs with a Hub repo (--hub_model_id), that whole model repo (history included). With a results repo, the
+    <tag>/ page of the results repo is rewritten from what is left: raw files of the stale jobs and every
+    aggregate (README, tables, figures, which mix arms) are deleted, then the repo history is squashed so no old
+    number survives in it; the next collect job regenerates the aggregates. -> removed local paths / repo ids"""
+    import glob
+    import shutil
+
+    removed = []
+    for j in sorted(stale):
+        d = jobs[j].out_dir.rstrip("/")
+        for path in [d] + sorted(glob.glob(glob.escape(d) + ".stale-*")):
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+                removed.append(path)
+    if hf_token is None:
+        print_fn(f"[purge] {len(removed)} local dir(s) erased (no Hub token: Hub copies untouched)")
+        return removed
+    from huggingface_hub import CommitOperationDelete, HfApi
+
+    api = HfApi(token=hf_token)
+    for j in sorted(stale):
+        repo = _cmd_value(jobs[j].build(), "--hub_model_id") if jobs[j].kind == "align" else None
+        if repo and api.repo_exists(repo):
+            api.delete_repo(repo)
+            removed.append(repo)
+            print_fn(f"[purge] {j}: Hub model repo {repo} deleted")
+    if results_repo and tag and api.repo_exists(results_repo, repo_type="dataset"):
+        raw = tuple(f"{tag}/raw/{j}/" for j in stale)
+        files = [f for f in api.list_repo_files(results_repo, repo_type="dataset") if f.startswith(f"{tag}/")
+                 and (f.startswith(raw) or not f.startswith(f"{tag}/raw/"))]
+        if files:
+            api.create_commit(results_repo, [CommitOperationDelete(path_in_repo=f) for f in files],
+                              repo_type="dataset", commit_message=f"{tag}: purge {len(stale)} stale job(s)")
+            api.super_squash_history(results_repo, repo_type="dataset",
+                                     commit_message="history squashed after purging stale results")
+            removed.append(f"{results_repo}:{tag} ({len(files)} files)")
+            print_fn(f"[purge] {results_repo}/{tag}: {len(files)} file(s) of stale jobs and aggregates deleted, "
+                     "history squashed")
+    print_fn(f"[purge] {len(removed)} item(s) erased")
+    return removed
 
 
 def drop_stale_archives(job: Job, print_fn=print) -> List[str]:

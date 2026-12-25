@@ -3,7 +3,8 @@
 seqcls : "<prefix_a><a><prefix_b><b>" -- the first segment is truncated so the second always fits; the head
          reads the LAST token (it has seen the whole input under causal attention).
 tokcls : each pre-tokenized word is tokenized on its own (preceded by a space except for the first word and for
-         scripts written without spaces); the label sits on the word's first piece.
+         scripts written without spaces); the label sits on the word's LAST piece: under causal attention it is
+         the only piece that has seen the whole word (protocol TOKCLS_PROTOCOL; v1 used the first piece).
 qa     : "Question: <q>\\nContext: " + context window; the context is cut into overlapping windows (doc stride)
          so the question precedes every context token; start/end labels are token positions in the window
          (0 = answer not in this window).
@@ -37,8 +38,8 @@ def tokcls_features(rows, tok, lang: str, max_length: int) -> List[Dict]:
             pieces = _ids(tok, (sep if wi else "") + w) or _ids(tok, " " + w)
             if not pieces or len(ids) + len(pieces) > max_length:
                 break
-            labels.extend([int(lab)] + [-100] * (len(pieces) - 1))
-            word_ids.extend([wi] + [-1] * (len(pieces) - 1))
+            labels.extend([-100] * (len(pieces) - 1) + [int(lab)])
+            word_ids.extend([-1] * (len(pieces) - 1) + [wi])
             ids.extend(pieces)
         # words cut by max_length keep their gold label and count as errors (predicted: label 0)
         out.append({"input_ids": ids, "labels": labels, "word_ids": word_ids, "gold": [int(x) for x in r["labels"]]})

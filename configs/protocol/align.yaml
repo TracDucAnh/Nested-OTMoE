@@ -42,10 +42,18 @@ log_every: 10
 afp_layer: 0                     # AFP (Li et al., NAACL 2024): first layer after the embeddings
 afp_temperature: 0.05
 afp_alpha: 1.5
+afp_pooling: last                # released script: POOLER="last-1" (last token of the first layer)
+afp_change_prob: 0.5             # CIF pair reversed (target input, answer in English), released change_probability
 sara_lambda_js: 1.5              # SARA (2026), Sec. 4.3: lambda_JS fixed at 1.5 (best of {0.5,1,1.5,2})
-hidden_ot_eps: 0.05              # Dinh et al. (2026), hidden-state OT, stage order reversed (align -> fine-tune)
-hidden_ot_iters: 50
-hidden_ot_keep: 1.0
+# Hidden-OT, Dinh et al. (EMNLP 2026): the released main configuration (README of
+# github.com/TracDucAnh/Multilingual-Optimal-Transport): L = L_LM + 10 L_OT + 50 L_Reg (+ LB), layers [L/4, 3L/4)
+# with learned softmax layer weights, Sinkhorn eps 0.1 / 100 iterations; stage order reversed (align -> fine-tune)
+hidden_ot_lm: 1.0
+hidden_ot_lambda_ot: 10.0
+hidden_ot_lambda_reg: 50.0
+hidden_ot_eps: 0.1
+hidden_ot_iters: 100
+hidden_ot_mean_layer: false
 
 # Nested-OTMoE (main method); values of configs/train/nested_otmoe.yaml.
 # Probe sentences (Stage 0) are drawn from the SHARED alignment set (its FLORES records, which cover every
@@ -65,8 +73,10 @@ max_anchors: 4
 macro_eps: 0.05
 macro_iters: 200
 debias: false
-micro_eps: 0.1
-micro_iters: 20
+micro_eps: 0.1                   # relative: eps = 0.1 x mean token cost of each (target, anchor) pair; the absolute
+micro_eps_scale: relative        # eps = 0.1 of the 2026-12-25 run gave a ~uniform plan (row entropy 0.99, modal_runs::micro)
+micro_iters: 50
+micro_skip_first: true           # the first (attention-sink) token is left out of the token plan
 prior: none
 prior_rho: 0.0
 detach_anchor: true

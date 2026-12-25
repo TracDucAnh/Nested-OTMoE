@@ -184,13 +184,20 @@ anchor with no gradient and no dropout (a detached teacher).
      && \text{(centered token cost)}\\
   &= \tfrac12\big\|\mu^l(q_i)-\mu^l(\bar q_j)\big\|^2
      && \mu^l(q)=\textstyle\sum_e q_e\, r^l_e/\|r^l_e\|\\
-  \gamma^{l,x} &= \argmin_{\gamma\in\Pi(\frac1n\mathbf 1_n,\frac1m\mathbf 1_m)}
-     \langle \sg(\kappa^{l,x}),\gamma\rangle-\varepsilon_{\mathrm{mic}}H(\gamma)
-     && (\varepsilon_{\mathrm{mic}}{=}0.1,\ 20\text{ it., no gradient})\\
+  \gamma^{l,x} &= \argmin_{\gamma\in\Pi(a,b)}
+     \langle \sg(\kappa^{l,x}),\gamma\rangle-\varepsilon^{l,x}_{\mathrm{mic}}H(\gamma),
+     \quad \varepsilon^{l,x}_{\mathrm{mic}}=0.1\cdot\overline{\kappa^{l,x}}
+     && (50\text{ it., no gradient})\\
   \mathcal L_{\mathrm{OT}}(t) &= \textstyle\sum_{l\in\M}\sum_{x\in S(t)}\tilde w_x(t)\,
      \big\langle \gamma^{l,x},\,\kappa^{l,x}\big\rangle
 \end{align*}
-\vspace{-1.2em}
+$a$ and $b$ are uniform over the tokens $2..n$ and $2..m$: the first position is the attention sink (a massive
+activation, Sun et al., 2024) and carries no content to match. The entropic scale is relative,
+$\overline{\kappa^{l,x}}$ being the mean cost over the valid pairs. With an absolute $\varepsilon=0.1$ the plan is
+almost uniform on Granite-3.1-3B, because $\kappa$ has a median of only $\approx 0.02$ (row entropy 0.99 of its
+maximum, KL to $a\otimes b$ 0.02). The relative scale gives row entropy 0.65 and KL 1.31, with marginal error
+$10^{-3}$ after 50 iterations.
+\vspace{-0.4em}
 \paragraph{Objective.}
 \[
   \mathcal L \;=\; \lambda_{\mathrm{LM}}\,\mathcal L_{\mathrm{LM}}(y^t)
@@ -216,7 +223,11 @@ not $q=\bar q$. The two subtracted terms depend only on $i$ or only on $j$, so t
         and the same $\lambda_{\mathrm{LB}}$. Arms differ \emph{only} in their objective. FLORES is used only
         for alignment, so no FLORES-based benchmark is reported.
   \item \textbf{Arms.} References: no-align, CPT. Trained prior work: AFP, SARA, Router-Align, Hidden-OT.
-        Inference-time prior work: Router Steering, INCLINE. Ours: \texttt{nested\_otmoe}.
+        Inference-time prior work: Router Steering, INCLINE. Ours: \texttt{nested\_otmoe}. Each baseline keeps
+        the objective, layers, loss weights and selection grid of its released code or paper (e.g.\ Hidden-OT:
+        $\mathcal L_{\mathrm{LM}}+10\,\mathcal L_{\mathrm{OT}}+50\,\mathcal L_{\mathrm{Reg}}$ on layers
+        $[L/4,3L/4)$; AFP: last-token InfoNCE at layer 1 plus bidirectional CIF). Only the budget, the LoRA
+        and $\lambda_{\mathrm{LB}}$ are shared; Hidden-OT is aligned before fine-tuning, the reverse of its paper.
   \item \textbf{Retrieval measurement.} Hidden states are mean-pooled \emph{without the first token} (it carries a
         massive activation) and centered per language before cosine nearest-neighbour search.
   \item \textbf{Backbones and statistics.} 3B (Granite-3.1-3B-A800M) $\to$ 8B $\to$ 14--30B, with go/no-go

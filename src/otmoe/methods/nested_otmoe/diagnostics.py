@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from otmoe.methods.nested_otmoe.ot import entropic_ot, routing_cost, uniform_marginals
+from otmoe.methods.nested_otmoe.ot import micro_plan, routing_cost
 from otmoe.modeling.moe import RouterTap, get_decoder
 
 
@@ -31,15 +31,15 @@ def routing_probs(model, tokenizer, gates, texts: Sequence[str], layers: Sequenc
 @torch.no_grad()
 def ot_between(q_t: Dict[int, torch.Tensor], mask_t: torch.Tensor, q_a: Dict[int, torch.Tensor],
                mask_a: torch.Tensor, item_idx: torch.Tensor, cost: torch.Tensor, layers: Sequence[int],
-               eps: float, iters: int, keep_plans: bool = False):
+               eps: float, iters: int, keep_plans: bool = False, eps_scale: str = "relative",
+               skip_first: bool = True):
     """Per (item, anchor) pair and layer: transport plan and OT value <P, kappa>.
     q_t / mask_t: targets [B, Tt]; q_a / mask_a: anchors [Na, Ta]; item_idx [Na] -> target row of each anchor.
     Returns values [Na, |layers|] (numpy) and, if keep_plans, plans[li] = [Na, Tt, Ta] (cpu)."""
-    a_marg, b_marg = uniform_marginals(mask_t[item_idx]), uniform_marginals(mask_a)
     vals, plans = [], []
     for li, l in enumerate(layers):
         kappa = routing_cost(q_t[l][item_idx], cost[li], q_a[l])   # [Na, Tt, Ta]
-        plan, _ = entropic_ot(kappa, a_marg, b_marg, eps, iters)
+        plan = micro_plan(kappa, mask_t[item_idx], mask_a, eps, iters, eps_scale, skip_first)
         vals.append((plan * kappa).sum(dim=(-2, -1)))
         if keep_plans:
             plans.append(plan.cpu())

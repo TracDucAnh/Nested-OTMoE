@@ -59,17 +59,11 @@ def _old_contrastive(obj, items):
     n = len(items)
     ids, mask = obj.encode(en + xs)
     out, tap = obj.forward(ids, mask, obj.moe_layers, hidden_states=True)
-    pooled = obj.mean_pool(out.hidden_states[obj.layer + 1], mask)
+    pooled = obj.pool(out.hidden_states[obj.layer + 1], mask)
     loss = obj.info_nce(pooled[:n], pooled[n:], en, xs, obj.temperature)
     tmask = mask.clone()
     tmask[:n] = 0
     return loss, obj.lb_loss(tap, tmask)
-
-
-def _old_hidden_ot_english(obj, en_ids, en_mask):
-    with obj.reference():
-        ref = obj.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states[obj.layer + 1].float()
-    return ref, obj.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states[obj.layer + 1].float()
 
 
 @contextlib.contextmanager
@@ -120,19 +114,64 @@ def test_contrastive_early_stop_is_exact_and_cheaper(clean, tmp_path, method, ch
     _assert_same(_loss_and_grads(obj, lambda: obj.loss(items)[0]), _loss_and_grads(obj, lambda: obj.loss(items)[0]))
 
 
-def test_hidden_ot_early_stop_is_exact(clean, tmp_path):
-    obj, items = _objective(clean, "hidden_ot", tmp_path)
+def _released_hidden_ot_loss(obj, items):
+    """Dinh et al. (2026), released optimal_transport/Llama3-8B-OT-eng-reg.py, `compute_total_loss` with uniform
+    pooling (attention weights cancel under the per-token L2 normalisation) -- functions copied verbatim."""
+    import math
+
+    import torch.nn.functional as F
+
+    def sinkhorn(C, eps, max_iter):
+        C = C.float()
+        B, m, n = C.shape
+        log_a = torch.full((B, m), -math.log(m)); log_b = torch.full((B, n), -math.log(n))
+        f = torch.zeros(B, m); g = torch.zeros(B, n)
+        for _ in range(max_iter):
+            f = eps * log_a - eps * torch.logsumexp((g.unsqueeze(1) - C) / eps, dim=2)
+            g = eps * log_b - eps * torch.logsumexp((f.unsqueeze(2) - C) / eps, dim=1)
+        return torch.exp((f.unsqueeze(2) + g.unsqueeze(1) - C) / eps)
+
+    def pool(hidden, mask):
+        alpha = mask.float() / mask.float().sum(1, keepdim=True).clamp(min=1.0)
+        return F.normalize(hidden * alpha.unsqueeze(-1), p=2, dim=-1)
+
+    def ot_layer(h_tgt, h_en, tm, em, eps, it):
+        C = (1.0 - torch.bmm(h_tgt.float(), h_en.float().transpose(1, 2))).clamp(0.0, 2.0)
+        valid = tm.float().unsqueeze(2) * em.float().unsqueeze(1)
+        T = sinkhorn(C * valid + (1.0 - valid) * 2.0, eps, it)
+        return (C * T * valid).sum(dim=(1, 2)).mean()
+
+    a = obj.args
     en_ids, en_mask = obj.encode([rec[ENGLISH] for rec, _ in items])
-    old_ref, old_h = _old_hidden_ot_english(obj, en_ids, en_mask)
     with obj.reference():
-        new_ref = obj.hidden_at(en_ids, en_mask, obj.layer).float()
-    new_h = obj.hidden_at(en_ids, en_mask, obj.layer).float()
-    assert torch.allclose(old_ref, new_ref, atol=1e-6) and torch.allclose(old_h, new_h, atol=1e-6)
-    # gradient through the truncated forward == through the full one
-    w = torch.randn_like(old_h)
-    old = _loss_and_grads(obj, lambda: (_old_hidden_ot_english(obj, en_ids, en_mask)[1] * w).sum())
-    new = _loss_and_grads(obj, lambda: (obj.hidden_at(en_ids, en_mask, obj.layer).float() * w).sum())
-    _assert_same(old, new)
+        frz = obj.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states
+    lora = obj.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states
+    ids, mask = obj.encode([rec[t] for rec, t in items])
+    out, tap = obj.forward(ids, mask, obj.moe_layers, hidden_states=True)
+    w = F.softmax(obj.layer_logits, dim=0)
+    ot = sum(w[i] * ot_layer(pool(out.hidden_states[l + 1], mask), pool(frz[l + 1].float(), en_mask), mask, en_mask,
+                             a.hidden_ot_eps, a.hidden_ot_iters) for i, l in enumerate(obj.ot_layers))
+    m = en_mask.float()
+    reg = sum(w[i] * ((((lora[l + 1].float() - frz[l + 1].float()) ** 2).sum(-1) * m).sum(1) / m.sum(1).clamp(min=1.0)).mean()
+              for i, l in enumerate(obj.ot_layers))
+    lm = obj.lm_loss(out.last_hidden_state, ids, mask)
+    return lm + a.hidden_ot_lambda_ot * ot + a.hidden_ot_lambda_reg * reg + obj.lambda_lb * obj.lb_loss(tap, mask)
+
+
+def test_hidden_ot_matches_the_released_code(clean, tmp_path):
+    obj, items = _objective(clean, "hidden_ot", tmp_path)
+    obj.args.hidden_ot_iters = 20
+    with torch.no_grad():                      # non-trivial layer weights and adapter (LoRA B = 0 at init)
+        obj.layer_logits.copy_(torch.randn_like(obj.layer_logits))
+        for p in obj.params:
+            if p is not obj.layer_logits:
+                p.add_(0.01 * torch.randn_like(p))
+    idx = [i for i, p in enumerate(obj.params) if p is obj.layer_logits]
+    assert len(idx) == 1 and obj.extra_param_groups()[0]["lr_scale"] == 10.0
+    mine = _loss_and_grads(obj, lambda: obj.loss(items)[0])
+    released = _loss_and_grads(obj, lambda: _released_hidden_ot_loss(obj, items))
+    _assert_same(mine, released)
+    assert mine[1][idx[0]].abs().sum() > 0                                 # the layer weights learn
 
 
 def test_hidden_at_matches_hidden_states_at_every_block(clean, tmp_path):

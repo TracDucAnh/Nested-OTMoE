@@ -126,3 +126,37 @@ def test_old_nested_arm_and_its_downstream_jobs_rerun(tmp_path):
     assert {"align/nested_otmoe/s42", "diag/nested_otmoe/s42", "ft/nested_otmoe/xnli/s42"} <= set(stale), stale
     assert "tau_min 0.0 != 0.1" in stale["align/nested_otmoe/s42"]
     assert "align/sara/s42" not in stale
+
+
+def test_hidden_ot_without_lm_term_reruns(tmp_path):
+    """Hidden-OT runs from before the LM term (no hidden_ot_lm in config.yaml) are re-run with their downstream."""
+    from otmoe.pipeline import build_jobs, load_plan, stale_jobs
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    plan = load_plan(os.path.join(root, "configs", "plans", "small_granite3b.yaml"))
+    plan["run_dir"] = str(tmp_path / "run")
+    plan["hub"]["namespace"] = None
+    jobs = build_jobs(plan, use_hub=False)
+    with open(os.path.join(root, plan["align_config"])) as f:
+        proto = yaml.safe_load(f)
+    for jid, cfg in (("align/hidden_ot/s42", {"method": "hidden_ot"}), ("represent/hidden_ot/s42", None),
+                     ("align/sara/s42", {"method": "sara"})):
+        d = jobs[jid].out_dir
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "DONE.json"), "w") as f:
+            json.dump({"adapter_local": os.path.join(d, "final"), "adapter_hub": None}, f)
+        if cfg is not None:
+            with open(os.path.join(d, "config.yaml"), "w") as f:
+                yaml.safe_dump({"num_train_epochs": proto["num_train_epochs"], **cfg}, f)
+    stale = stale_jobs(jobs)
+    assert {"align/hidden_ot/s42", "represent/hidden_ot/s42"} <= set(stale), stale
+    assert "hidden_ot_lambda_reg 0.0 != 50.0" in stale["align/hidden_ot/s42"]
+    assert "align/sara/s42" not in stale
+
+
+def test_first_afp_reproduction_reruns(tmp_path):
+    from otmoe.config import budget_diff
+
+    old = {"method": "afp", "afp_layer": 0, "afp_alpha": 1.5}
+    new = {**old, "afp_pooling": "last", "afp_change_prob": 0.5}
+    assert set(budget_diff(old, new)) == {"afp_pooling", "afp_change_prob"} and budget_diff(new, new) == {}

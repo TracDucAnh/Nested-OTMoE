@@ -114,6 +114,19 @@ class AlignObjective:
         trainer. Must call backward itself."""
         raise NotImplementedError
 
+    def extra_param_groups(self) -> List[Dict]:
+        """Trainable tensors of the objective itself (not of the model), as optimizer groups
+        {"params": [...], "lr_scale": x, "weight_decay": w}. Default: none (the optimizer holds only the model's
+        parameters, exactly as before)."""
+        return []
+
+    def extra_state(self) -> Optional[Dict]:
+        """Values of the extra parameters, saved in every checkpoint (resume)."""
+        return None
+
+    def load_extra_state(self, state: Optional[Dict]) -> None:
+        pass
+
     def after_step(self, global_step: int) -> None:
         pass
 

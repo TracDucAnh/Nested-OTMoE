@@ -133,7 +133,7 @@ Mỗi run train lưu `config.yaml` (tham số đã resolve), `diagnostics/train_
 | W^ℓ(a,b), D(a,b) | `macro.pairwise_wasserstein`, `macro.normalized_dissimilarity` (`--macro_eps`, `--debias`) |
 | η, elig(x), flag(t), A(t) | `macro.build_mixture` (`--eta_quantile`) |
 | τ = τ0·IQR, w_x(t), S(t) | `macro.build_mixture` (`--tau0`, `--delta`, `--max_anchors`) |
-| κ^ℓ = qᵀC^ℓq′, γ* | `objective._micro_batch`, `ot.entropic_ot` (`--micro_eps`, `--micro_iters`) |
+| κ^ℓ = ½‖μ(q) − μ(q′)‖², γ* | `objective._micro_batch`, `ot.micro_plan` (`--micro_eps` × mean κ, `--micro_iters`, token sink bỏ khỏi marginal) |
 | ρ KL(γ‖γ0) (FastAlign prior) | `--prior diagonal --prior_rho ρ --prior_tension` |
 | L = L_LM + λ_LB L_LB + λ_OT Σ L_OT(t) | `--lambda_lm`, `--lambda_lb`, `--lambda_ot`; L_OT cộng theo ℓ ∈ M, trung bình theo item |
 | stop-gradient, tính lại mỗi K bước | `--refresh_every K` |

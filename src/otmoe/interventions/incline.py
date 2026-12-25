@@ -1,8 +1,9 @@
 """INCLINE (Wang et al., ACL 2025): inference-time cross-lingual intervention.
 
 Fit:   for every decoder layer l, W_l = argmin_W sum_i || h_s(i,l) W - h_t(i,l) ||^2 on the LAST-token hidden states
-       of parallel sentences (source = evaluated language, target = English). Closed-form least squares; a tiny
-       ridge (1e-4 of the mean eigenvalue) is added only for numerical stability.
+       of parallel sentences (source = evaluated language, target = English). Plain least squares, no bias and no
+       ridge (paper Eq. 2; the released code calls a plain lstsq). With fewer sentences than hidden dimensions the
+       system is under-determined and lstsq returns the minimum-norm solution, as numpy's does.
 Apply: at the last token of the input, at every layer: h <- h + alpha * h W_l   (paper Eq. 3-4).
 The parallel sentences come from the shared alignment set (500 per language, as in the paper).
 """
@@ -55,15 +56,12 @@ class Incline:
         return {i: torch.cat(v) for i, v in feats.items()}
 
     def fit(self, decoder, tokenizer, src_texts: List[str], tgt_texts: List[str], device, batch_size: int = 16,
-            max_length: int = 128, ridge: float = 1e-4) -> None:
+            max_length: int = 128) -> None:
         hs = self._last_token_states(decoder, tokenizer, src_texts, device, batch_size, max_length)
         ht = self._last_token_states(decoder, tokenizer, tgt_texts, device, batch_size, max_length)
         self.W = {}
         for i in hs:
-            x, y = hs[i], ht[i]
-            gram = x.T @ x
-            gram += ridge * gram.diagonal().mean().clamp_min(1e-12) * torch.eye(gram.shape[0], dtype=gram.dtype)
-            self.W[i] = torch.linalg.solve(gram, x.T @ y).float().to(device)
+            self.W[i] = torch.linalg.lstsq(hs[i], ht[i], driver="gelsd").solution.float().to(device)
         logger.info(f"INCLINE: fitted {len(self.W)} layer matrices on {len(src_texts)} parallel sentences")
 
     # ---------------------------------------------------------------------------------- intervention

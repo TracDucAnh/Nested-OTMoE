@@ -172,7 +172,7 @@ def test_without_barrier_stages_overlap(tmp_path):
 
 def test_stale_budget_detected_and_archived(tmp_path):
     """A finished align job trained with another budget (5 epochs, the protocol now says 3) and everything built on
-    its adapter are reported; run_plan stops, --archive_stale renames them so that they run again."""
+    its adapter are reported; run_plan stops, --purge_stale erases them so that they run again."""
     import subprocess
 
     import yaml
@@ -185,7 +185,8 @@ def test_stale_budget_detected_and_archived(tmp_path):
     plan["hub"]["namespace"] = None
     jobs = build_jobs(plan, use_hub=False)
     with open(os.path.join(root, plan["align_config"])) as f:
-        epochs = yaml.safe_load(f)["num_train_epochs"]
+        align_cfg = yaml.safe_load(f)
+    epochs = align_cfg["num_train_epochs"]
 
     def finish(jid, cfg=None):
         d = jobs[jid].out_dir
@@ -201,7 +202,7 @@ def test_stale_budget_detected_and_archived(tmp_path):
 
     finish("align/cpt/s42", {"num_train_epochs": epochs + 2})       # old budget
     finish("ft/cpt/xnli/s42")                                       # built on the old adapter
-    finish("align/afp/s42", {})                                     # current budget
+    finish("align/afp/s42", {k: align_cfg[k] for k in ("afp_pooling", "afp_change_prob")})   # current budget
     finish("ft/afp/xnli/s42")
     stale = stale_jobs(jobs)
     assert set(stale) == {"align/cpt/s42", "ft/cpt/xnli/s42"}, stale
@@ -213,10 +214,10 @@ def test_stale_budget_detected_and_archived(tmp_path):
     run = lambda *extra: subprocess.run([sys.executable, "scripts/run_plan.py", "--plan", str(path), "--no_hub",
                                          "--dry_run", *extra], cwd=root, capture_output=True, text=True, env=env)
     r = run()
-    assert r.returncode != 0 and "[stale] align/cpt/s42" in r.stdout and "--archive_stale" in r.stderr
-    r = run("--archive_stale", "--arms", "cpt", "--tasks", "xnli")
+    assert r.returncode != 0 and "[stale] align/cpt/s42" in r.stdout and "--purge_stale" in r.stderr
+    r = run("--purge_stale", "--arms", "cpt", "--tasks", "xnli")
     assert r.returncode == 0, r.stderr
-    assert os.path.exists(jobs["align/cpt/s42"].done_path)         # dry run: nothing renamed
+    assert os.path.exists(jobs["align/cpt/s42"].done_path)         # dry run: nothing deleted
     todo = [l.split()[1] for l in r.stdout.splitlines() if l.startswith("[todo]")]
     assert "align/cpt/s42" in todo and "ft/cpt/xnli/s42" in todo     # ...but listed as they will run again
     assert "align/afp/s42" not in todo                                # current budget: kept
@@ -238,3 +239,21 @@ def test_old_results_of_a_stale_job_are_deleted_once_it_finished_again(tmp_path)
     (out / "DONE.json").write_text(json.dumps({"ok": True}))
     assert drop_stale_archives(job) == [str(old)]
     assert not old.exists() and out.exists() and other.exists()
+
+
+def test_purge_erases_the_old_run_completely(tmp_path):
+    """Clean-experiment rule: a job decided to run again keeps nothing of its old run (no .stale-* archive)."""
+    from otmoe.pipeline import Job, purge_stale
+
+    out = tmp_path / "align" / "afp" / "s42"
+    (out / "final").mkdir(parents=True)
+    (out / "DONE.json").write_text("{}")
+    old = tmp_path / "align" / "afp" / "s42.stale-20261225-100000"
+    old.mkdir()
+    keep = tmp_path / "align" / "sara" / "s42"
+    keep.mkdir(parents=True)
+    jobs = {"align/afp/s42": Job("align/afp/s42", "align", str(out), [], lambda: ["true"]),
+            "align/sara/s42": Job("align/sara/s42", "align", str(keep), [], lambda: ["true"])}
+    removed = purge_stale(jobs, {"align/afp/s42": "afp_pooling mean != last"})
+    assert set(removed) == {str(out), str(old)}
+    assert not out.exists() and not old.exists() and keep.exists()

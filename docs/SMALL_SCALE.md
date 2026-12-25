@@ -275,41 +275,51 @@ variants:
 - Job align đang dở (có checkpoint) với ngân sách khác cấu hình hiện tại thì **không** được resume: trộn hai LR
   schedule và hai micro-batch trong một run. `align.py` báo lỗi `holds checkpoints trained with another budget`;
   `run_plan` liệt kê nó trong `[stale]` như job đã xong.
-- `[stale] ...` rồi lệnh dừng: một job align đã xong với ngân sách khác cấu hình hiện tại (ví dụ 5 epoch trong khi
-  `configs/protocol/align.yaml` giờ là 3), kèm các job xây trên adapter của nó. Chúng không so sánh được với các
-  arm train bây giờ. Chạy lại lệnh với `--archive_stale`: các thư mục này được đổi tên thành
-  `<dir>.stale-<thời gian>` và được train lại; khi job chạy lại xong thành công, bản `.stale-*` bị xoá (dòng
-  `[clean] ...` trong log), chỉ kết quả mới ở lại. Thêm `--dry_run` để xem trước danh sách (không đổi tên gì).
-- **Cập nhật 25/12/2026: chỉ train lại Nested-OTMoE (bản hiện tại), bỏ hẳn `nested_otmoe_en`, xoá mọi dấu
-  vết của v1.** Năm baseline (`cpt`, `afp`, `sara`, `router_align`, `hidden_ot`) giữ nguyên adapter và kết quả.
-  - Đã làm sẵn trên HF: xoá repo `<namespace>/otmoe-granite3b-nested_otmoe-s42` (v1) và
-    `<namespace>/otmoe-granite3b-nested_otmoe_en-s42`, xoá file của hai arm này trong `otmoe-results` và squash
-    lịch sử repo đó. Lần chạy mới tự tạo lại repo adapter `nested_otmoe` (private) khi push.
-  - Trên server:
-    ```bash
-    # 1. Dừng run_plan đang chạy (Ctrl-C trong tmux của nó), rồi chắc chắn không còn tiến trình align nào sống
-    ps aux | grep "[s]cripts/align.py"          # còn dòng nào thì: kill <PID>
-    # 2. Lấy code mới (plan không còn nested_otmoe_en)
-    git pull
-    # 3. Xoá sạch nested_otmoe_en và các bản v1 của nested_otmoe trên đĩa
-    find runs/small_granite3b -maxdepth 2 -name "nested_otmoe_en*" -exec rm -rf {} +
-    find runs/small_granite3b -path "*nested_otmoe*" -name "*.stale-*" -prune -exec rm -rf {} +
-    # 4. Nếu job EN kịp push trước khi bị dừng, repo của nó có thể vừa được tạo lại: xoá lần nữa
-    PYTHONPATH=src python -c "from otmoe.utils.common import load_hf_token; from huggingface_hub import HfApi; \
-    HfApi(token=load_hf_token()).delete_repo('<namespace>/otmoe-granite3b-nested_otmoe_en-s42', missing_ok=True)"
-    # 5. Chạy Stage 1 và 2
-    python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1,2 --archive_stale --dry_run
-    python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1,2 --archive_stale
-    ```
-  - Dry run: Stage 1 chỉ còn `align/nested_otmoe/s42`. Nếu run v2 đang dở có checkpoint, job resume từ
-    checkpoint gần nhất (lưu mỗi 600 bước), không train lại từ đầu. Stage 2 gồm 7 job represent (`none` + 6 arm
-    train), `diag/nested_otmoe/s42` và `collect/represent`. Không được có `align/` của 5 baseline, và không còn
-    job nào tên `nested_otmoe_en`.
-  - `collect/represent` ghi đè `granite3b/` trong `otmoe-results`. Mỗi job chạy lại xong thì thư mục `.stale-*`
-    của nó bị xoá (`[clean] ...`).
-  - Kiểm tra: log in bảng anchor (`anchor mixtures`): tiếng Anh không có thầy; afr ← nld/deu/…; jpn ← zho.
-    `runs/small_granite3b/align/nested_otmoe/s42/config.yaml` có `tau_min: 0.1`, `ppl_unit: parallel`.
-    `results.json` của Stage 2 có `retrieval_protocol` = `v2-skipfirst-center`.
+- `[stale] ...` rồi lệnh dừng: một job đã xong không còn khớp cấu hình hiện tại (ngân sách align, phiên bản
+  phương pháp, phép đo Stage 2, cách gán nhãn UD-POS/PAN-X, lưới chọn của Router Steering/INCLINE), kèm các job
+  xây trên nó. **Quy tắc thí nghiệm sạch: đã quyết định chạy lại thì xoá sổ hoàn toàn kết quả cũ.** Chạy lại lệnh
+  với `--purge_stale`. Trước khi chạy lại, nó xoá: thư mục local của các job đó (và mọi bản `.stale-*` cũ còn
+  sót); repo adapter HF của các job align đó (cả lịch sử); file raw của chúng và mọi bảng/hình tổng hợp của
+  `granite3b/` trong `otmoe-results` (rồi squash lịch sử). Không giữ bản lưu nào. Thêm `--dry_run` để xem trước
+  danh sách (không xoá gì). `--archive_stale` là tên cũ của cùng flag.
+- **Cập nhật 25/12/2026 (lượt 2): chạy lại sạch Nested-OTMoE, Hidden-OT, AFP; SARA, Router-Align, CPT giữ
+  nguyên.** Lý do (chi tiết ở `docs/CLEAN_PROTOCOL.md` §11 mục 1, 2, 15–17):
+  - Hidden-OT và AFP cài đặt trước đây **sai so với code gốc**, nay viết lại theo đúng code công bố (có test so
+    khớp loss và gradient với code Hidden-OT gốc).
+  - Nested-OTMoE: plan micro OT gần như đều (ε tuyệt đối quá lớn so với κ); nay ε tương đối và bỏ token sink.
+  - UD-POS/PAN-X: nhãn chuyển sang sub-token cuối. Mọi job ft/ftint của hai task này (mọi arm) chạy lại.
+  - Router Steering/INCLINE: lưới chọn theo bài gốc (chưa chạy trên server; nếu đã có `select/`, `zsselect/`
+    thì chúng là `[stale]`).
+
+  Đã làm sẵn trên HF (từ máy local): xoá repo `<namespace>/otmoe-granite3b-{nested_otmoe,hidden_ot,afp}-s42`, xoá
+  raw của 3 arm này và mọi bảng/hình tổng hợp của `granite3b/` trong `otmoe-results`, squash lịch sử. Raw của
+  `none`, `cpt`, `sara`, `router_align` còn nguyên; bảng/hình sẽ được `collect/represent` dựng lại.
+
+  Trên server:
+  ```bash
+  # 1. Dừng run_plan đang chạy (Ctrl-C trong tmux của nó) và chắc chắn không còn tiến trình align nào sống
+  ps aux | grep "[s]cripts/align.py"          # còn dòng nào thì: kill <PID>
+  # 2. Lấy code mới
+  git pull
+  # 3. Xem trước những gì sẽ bị xoá và chạy lại (không xoá gì)
+  python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1,2 --purge_stale --dry_run
+  # 4. Xoá sổ kết quả cũ và chạy Stage 1 + 2 từ đầu
+  python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1,2 --purge_stale
+  ```
+  - Danh sách `[stale]` mong đợi: `align/{nested_otmoe,hidden_ot,afp}/s42` (lý do: `micro_eps_scale absolute !=
+    relative`…, `hidden_ot_lambda_reg 0.0 != 50.0`…, `afp_change_prob 0.0 != 0.5, afp_pooling mean != last`),
+    `represent/{nested_otmoe,hidden_ot,afp}/s42`, `diag/nested_otmoe/s42` (`built on align/...`), và nếu Stage 3
+    đã chạy: mọi `ft/*/{udpos,panx}/s42` (`token-classification protocol v1-firstpiece != v2-lastpiece`) cùng
+    `ft/{nested_otmoe,hidden_ot,afp}/*/s42`. **Không** được có `align/` hay `represent/` của `cpt`, `sara`,
+    `router_align`, `none`. Thấy khác thì dừng và gửi output dry run về.
+  - Stage 1 chỉ gồm 3 job align trên; Stage 2 gồm 3 job represent, `diag/nested_otmoe/s42` và `collect/represent`.
+  - Kiểm tra sau khi chạy:
+    - `align/hidden_ot/s42/config.yaml` có `hidden_ot_lm: 1.0`, `hidden_ot_lambda_ot: 10.0`,
+      `hidden_ot_lambda_reg: 50.0`, `hidden_ot_eps: 0.1`, `hidden_ot_iters: 100`. Log in `hidden_ot: layers [8, ..., 23]`
+      (32 layer → [L/4, 3L/4) = [8, 24)) và có `layer_weight_max` trong `train_log.jsonl`.
+    - `align/afp/s42/config.yaml` có `afp_pooling: last`, `afp_change_prob: 0.5`.
+    - `align/nested_otmoe/s42/config.yaml` có `micro_eps_scale: relative`, `micro_skip_first: true`,
+      `micro_iters: 50`. `diag/nested_otmoe/s42/diag.json`: entropy plan theo hàng ≈ 0,6–0,7 (không còn ≈ 0,99).
 - `report.md` chỉ gồm các arm có trong pool của plan (`protocol.json`). Kết quả cũ của arm đã bỏ khỏi pool (ví
   dụ `midalign`) bị bỏ qua, log có dòng `[collect] ignoring arms outside the plan's pool`.
 - OOM: trước khi train, job đã dò bộ nhớ và tự chọn micro-batch / gradient checkpointing (mục 4.2, dòng

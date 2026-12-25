@@ -30,7 +30,8 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from otmoe.pipeline import build_jobs, exclude_jobs, load_plan, schedule, select_jobs, stale_jobs, trained_arms  # noqa: E402
+from otmoe.pipeline import (build_jobs, exclude_jobs, load_plan, purge_stale, schedule, select_jobs,  # noqa: E402
+                            stale_jobs, trained_arms)
 
 
 def main(argv=None):
@@ -54,10 +55,12 @@ def main(argv=None):
     p.add_argument("--no_hub", action="store_true", help="debug: keep aligned adapters local (no Hub push)")
     p.add_argument("--max_retries", type=int, default=1)
     p.add_argument("--dry_run", action="store_true")
-    p.add_argument("--archive_stale", action="store_true",
-                   help="rename finished jobs that no longer match the alignment budget or measurement protocol (and "
-                        "the jobs built on them) to <dir>.stale-<time> so that they run again; the old dir is "
-                        "deleted once its job has finished again")
+    p.add_argument("--purge_stale", "--archive_stale", dest="purge_stale", action="store_true",
+                   help="ERASE every result of the finished jobs that no longer match the alignment budget or "
+                        "measurement protocol (and of the jobs built on them) so that they run again from scratch: "
+                        "their local dirs, the Hub model repos of their adapters, their raw files and the "
+                        "aggregates in the results repo (history squashed). Nothing of the old run is kept. "
+                        "(--archive_stale is an old name of this flag.)")
     p.add_argument("--allow_stale", action="store_true",
                    help="keep finished jobs with another alignment budget (NOT comparable; for inspection only)")
     a = p.parse_args(argv)
@@ -108,20 +111,25 @@ def main(argv=None):
     if stale and not a.allow_stale:
         for j, why in sorted(stale.items(), key=lambda x: (all_jobs[x[0]].stage, x[0])):
             print(f"[stale] {j}: {why}")
-        if not a.archive_stale:
+        if not a.purge_stale:
             sys.exit(f"{len(stale)} job(s) do not match the current alignment budget or measurement protocol (listed "
-                     "above) and are not comparable with the jobs run now. Re-run with --archive_stale to move them "
-                     "to <dir>.stale-<time> and run them again (or --allow_stale to keep them, not recommended).")
+                     "above) and are not comparable with the jobs run now. Re-run with --purge_stale to ERASE their "
+                     "results (local, Hub adapters, results repo) and run them again (or --allow_stale to keep them, "
+                     "not recommended).")
         if not a.dry_run:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            for j in stale:
-                d = all_jobs[j].out_dir.rstrip("/")
-                os.rename(d, f"{d}.stale-{stamp}")
-            print(f"[stale] {len(stale)} job dir(s) moved to *.stale-{stamp}; they will run again")
-        else:   # dry run: nothing is renamed, but show the plan as it will run (stale jobs pending)
+            token = None
+            if use_hub:
+                from otmoe.utils.common import load_hf_token
+                token = load_hf_token(".env", None)
+            results_repo = plan["hub"].get("results_repo") or (
+                f"{plan['hub']['namespace']}/otmoe-results" if use_hub else None)
+            purge_stale(all_jobs, stale, results_repo, plan["tag"], token)
+            print(f"[stale] {len(stale)} job(s) erased; they will run again from scratch")
+        else:   # dry run: nothing is deleted, but show the plan as it will run (stale jobs pending)
             for j in stale:
                 all_jobs[j].pretend_pending = True
-            print(f"[stale] dry run: {len(stale)} job dir(s) would be moved to *.stale-<time> and run again")
+            print(f"[stale] dry run: the results of {len(stale)} job(s) would be ERASED (local dirs, Hub adapter "
+                  "repos, results-repo files) and the jobs run again")
     jobs = exclude_jobs(select_jobs(all_jobs, a.only), a.exclude)
     if a.stages:
         want = {int(x) for x in a.stages.split(",")}

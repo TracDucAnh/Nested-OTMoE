@@ -13,10 +13,18 @@ from typing import Dict, List
 from otmoe.align.data import ENGLISH
 from otmoe.xtreme.languages import ISO_TO_FLORES
 
-# selection grids (same budget for both: 4 configurations, chosen once on the XNLI dev sets, non-English mean)
-STEERING_GRID = [{"steer_tau": t, "steer_lambda": l} for t in (0.1, 0.2) for l in (0.5, 1.0)]
-INCLINE_GRID = [{"alpha": a} for a in (0.1, 0.25, 0.5, 1.0)]
+# Selection grids, each the one of its own paper (chosen once on the XNLI dev sets, non-English mean, or XCOPA dev
+# for zero-shot). The grids differ in size on purpose: each baseline gets the search its authors used.
+#   Router Steering (Bandarkar et al., ICLR 2026, Sec. 4): tau in {0.25, 0.3, 0.4, 0.5}; soft steering with
+#     lambda = 0.5, or hard steering.
+#   INCLINE (Wang et al., ACL 2025; released code): alpha in [-1, 1] by steps of 0.1 (0 = no intervention).
+STEERING_TAUS = (0.25, 0.3, 0.4, 0.5)
+STEERING_MODES = ({"steer_mode": "soft", "steer_lambda": 0.5}, {"steer_mode": "hard"})
+STEERING_GRID = [{"steer_tau": t, **m} for t in STEERING_TAUS for m in STEERING_MODES]
+INCLINE_GRID = [{"alpha": round(0.1 * k, 1)} for k in range(-10, 11)]
 INCLINE_PAIRS = 500
+# written into selected.json; selections made with another grid are stale (pipeline.selection_outdated)
+SELECTION_GRID_VERSION = "v2-paper-grids"
 
 
 def parallel_pairs(align_set: dict, lang: str, n: int = INCLINE_PAIRS):
@@ -47,19 +55,21 @@ def generic_english(align_set: dict, n: int = 1000) -> List[str]:
 
 def steering_args(cfg: Dict, band: List[int]) -> SimpleNamespace:
     """Arguments expected by MoERouterController (layers are 1-indexed inclusive there)."""
-    return SimpleNamespace(steering="soft", steer_lambda=cfg["steer_lambda"], steer_tau=cfg["steer_tau"],
+    return SimpleNamespace(steering=cfg.get("steer_mode", "soft"), steer_lambda=cfg.get("steer_lambda", 0.5),
+                           steer_tau=cfg["steer_tau"],
                            steer_layers=[min(band) + 1, max(band) + 1], steer_id_batch_size=8,
                            steer_id_max_length=512)
 
 
 def steering_grid(delta, band: List[int]) -> List[Dict]:
     """STEERING_GRID, unless no tau of it selects any expert in the band for this model (Delta too small): then an
-    equally sized grid with tau relative to max Delta (0.5x, 0.25x) is used; the fallback is flagged."""
+    equally sized grid with the paper's taus taken relative to max Delta (tau x max Delta / 0.5, so the largest
+    tau selects only the top expert) is used; the fallback is flagged."""
     mx = float(delta[[l for l in band if l < delta.shape[0]]].max())
     if any(mx > g["steer_tau"] for g in STEERING_GRID):
         return STEERING_GRID
-    taus = sorted({round(f * mx, 4) for f in (0.5, 0.25)}, reverse=True)
-    return [{"steer_tau": t, "steer_lambda": l, "relative_tau_fallback": True} for t in taus for l in (0.5, 1.0)]
+    taus = [round(t / max(STEERING_TAUS) * mx * 0.999, 4) for t in STEERING_TAUS]
+    return [{"steer_tau": t, **m, "relative_tau_fallback": True} for t in taus for m in STEERING_MODES]
 
 
 def load_selected(path: str) -> Dict:
@@ -70,4 +80,5 @@ def load_selected(path: str) -> Dict:
 def save_selected(path: str, intervention: str, config: Dict, scores: List[Dict]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"intervention": intervention, "config": config, "grid_scores": scores}, f, indent=2)
+        json.dump({"intervention": intervention, "config": config, "grid_scores": scores,
+                   "grid_version": SELECTION_GRID_VERSION}, f, indent=2)
