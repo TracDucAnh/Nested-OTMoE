@@ -307,7 +307,7 @@ variants:
   python scripts/run_plan.py --plan configs/plans/small_granite3b.yaml --stages 1,2 --purge_stale
   ```
   - Danh sách `[stale]` mong đợi: `align/{nested_otmoe,hidden_ot,afp}/s42` (lý do: `micro_eps_scale absolute !=
-    relative`…, `hidden_ot_lambda_reg 0.0 != 50.0`…, `afp_change_prob 0.0 != 0.5, afp_pooling mean != last`),
+    relative`…, `hidden_ot_bos_eos False != True`, `hidden_ot_lambda_reg 0.0 != 50.0`…, `afp_change_prob 0.0 != 0.5, afp_pooling mean != last`),
     `represent/{nested_otmoe,hidden_ot,afp}/s42`, `diag/nested_otmoe/s42` (`built on align/...`), và nếu Stage 3
     đã chạy: mọi `ft/*/{udpos,panx}/s42` (`token-classification protocol v1-firstpiece != v2-lastpiece`) cùng
     `ft/{nested_otmoe,hidden_ot,afp}/*/s42`. **Không** được có `align/` hay `represent/` của `cpt`, `sara`,
@@ -315,7 +315,7 @@ variants:
   - Stage 1 chỉ gồm 3 job align trên; Stage 2 gồm 3 job represent, `diag/nested_otmoe/s42` và `collect/represent`.
   - Kiểm tra sau khi chạy:
     - `align/hidden_ot/s42/config.yaml` có `hidden_ot_lm: 1.0`, `hidden_ot_lambda_ot: 10.0`,
-      `hidden_ot_lambda_reg: 50.0`, `hidden_ot_eps: 0.1`, `hidden_ot_iters: 100`. Log in `hidden_ot: layers [8, ..., 23]`
+      `hidden_ot_lambda_reg: 50.0`, `hidden_ot_eps: 0.1`, `hidden_ot_iters: 100`, `hidden_ot_bos_eos: true`. Log in `hidden_ot: layers [8, ..., 23]`
       (32 layer → [L/4, 3L/4) = [8, 24)) và có `layer_weight_max` trong `train_log.jsonl`.
     - `align/afp/s42/config.yaml` có `afp_pooling: last`, `afp_change_prob: 0.5`.
     - `align/nested_otmoe/s42/config.yaml` có `micro_eps_scale: relative`, `micro_skip_first: true`,

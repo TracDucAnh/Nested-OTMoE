@@ -64,6 +64,8 @@ def add_common_align_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--hidden_ot_lambda_ot", type=float, default=10.0)
     g.add_argument("--hidden_ot_lambda_reg", type=float, default=50.0, help="English regularization L_Reg")
     g.add_argument("--hidden_ot_lm", type=float, default=1.0, help="LM loss on the target sentence")
+    g.add_argument("--hidden_ot_bos_eos", action=argparse.BooleanOptionalAction, default=True,
+                   help="encode every sentence as BOS + text + EOS, as the released dataloader (_encode)")
     g.add_argument("--hidden_ot_mean_layer", action=argparse.BooleanOptionalAction, default=False,
                    help="plain mean over layers instead of the learned softmax layer weights")
     g.add_argument("--router_align_layers", default=None,
@@ -120,12 +122,15 @@ class SharedSetObjective(AlignObjective):
     def step(self, k: int) -> Dict[str, float]:
         items = [(self.records[self.items[i][0]], self.items[i][1]) for i in self.batches[k].tolist()]
         m = accumulate_with_oom_retry(items, self.args.align_micro_batch_size, self.params, self.loss,
-                                      self.METRICS, self.args.align_min_micro_batch_size)
+                                      self.METRICS, self.args.align_min_micro_batch_size, on_retry=self.on_oom_retry)
         if 0 < m["micro_batch_size"] < min(self.args.align_micro_batch_size, len(items)):
             # an OOM happened: keep the smaller micro-batch instead of failing again on every step
             self.args.align_micro_batch_size = int(m["micro_batch_size"])
             logger.warning(f"{self.name}: micro-batch lowered to {self.args.align_micro_batch_size} for the rest of the run")
         return m
+
+    def on_oom_retry(self) -> None:
+        """Called when an OOM makes the whole step run again (see accumulate_with_oom_retry)."""
 
     def loss(self, items: Sequence[Tuple[dict, str]]):
         raise NotImplementedError
@@ -248,6 +253,16 @@ class _PairContrastive(SharedSetObjective):
     def setup_queue(self, n_negatives: int):
         self.n_negatives = max(0, int(n_negatives))
         self.queue = []                      # FIFO of (keys, key ids, query ids), newest last
+
+    def step(self, k: int) -> Dict[str, float]:
+        self._queue_at_step_start = list(getattr(self, "queue", []))
+        return super().step(k)
+
+    def on_oom_retry(self) -> None:
+        """The redone step starts from the queue of the start of the step: the keys of the aborted attempt are
+        neither queued twice nor used as negatives of their own step."""
+        if getattr(self, "n_negatives", 0):
+            self.queue = list(self._queue_at_step_start)
 
     def queued(self, n_in_batch: int):
         """The most recent max(0, n_negatives - (n - 1)) keys: negatives per anchor stay n_negatives whatever the
@@ -407,6 +422,8 @@ class HiddenOTObjective(SharedSetObjective):
              batch (Alqahtani et al., 2021, eq. 2).
       Layers are combined by learnable softmax weights shared by L_OT and L_Reg (`--mean_layer false`, the main
       configuration), trained with 10x the learning rate and no weight decay.
+      Sentences are encoded as BOS + text + EOS whatever the tokenizer adds by default, truncated in the text, right
+      padding (released dataloader/alignment_dataloader.py, `_encode`): BOS and EOS enter L_LM, L_OT and L_Reg.
     lambda_OT = 10, lambda_Reg = 50 (README). Protocol deviations (docs/CLEAN_PROTOCOL.md section 11): align BEFORE
     the task fine-tuning (the paper fine-tunes first), the shared LoRA / budget / data of every arm."""
     name = "hidden_ot"
@@ -437,6 +454,22 @@ class HiddenOTObjective(SharedSetObjective):
         if state and "layer_logits" in state:
             with torch.no_grad():
                 self.layer_logits.copy_(state["layer_logits"].to(self.layer_logits.device))
+
+    def encode(self, texts: List[str], max_length: int = None):
+        if not self.args.hidden_ot_bos_eos:
+            return super().encode(texts, max_length)
+        tok = self.ctx.tokenizer
+        bos = [tok.bos_token_id] if tok.bos_token_id is not None else []
+        eos = [tok.eos_token_id] if tok.eos_token_id is not None else []
+        keep = (max_length or self.args.align_max_length) - len(bos) - len(eos)
+        seqs = [bos + tok.encode(t, add_special_tokens=False)[:keep] + eos for t in texts]
+        pad = tok.pad_token_id if tok.pad_token_id is not None else (eos[0] if eos else 0)
+        ids = torch.full((len(seqs), max(map(len, seqs))), pad, dtype=torch.long)
+        mask = torch.zeros_like(ids)
+        for i, seq in enumerate(seqs):
+            ids[i, :len(seq)] = torch.tensor(seq, dtype=torch.long)
+            mask[i, :len(seq)] = 1
+        return ids.to(self.info.device), mask.to(self.info.device)
 
     def combine(self, per_layer: List[torch.Tensor]) -> torch.Tensor:
         stacked = torch.stack(per_layer)

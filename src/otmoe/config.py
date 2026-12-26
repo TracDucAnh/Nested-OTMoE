@@ -89,7 +89,9 @@ METHOD_KEYS = {
     # a missing hidden_ot_lambda_reg marks the runs of the first, unfaithful reproduction (no LM term, one layer,
     # English side not frozen in the OT, detached plan; Dec 2026): re-run
     "hidden_ot": {"hidden_ot_lm": 0.0, "hidden_ot_lambda_ot": 1.0, "hidden_ot_lambda_reg": 0.0, "hidden_ot_eps": None,
-                  "hidden_ot_iters": None, "hidden_ot_mean_layer": None},
+                  "hidden_ot_iters": None, "hidden_ot_mean_layer": None,
+                  # missing: sentences without the released BOS + text + EOS encoding (before 26/12/2026): re-run
+                  "hidden_ot_bos_eos": False},
 }
 
 

@@ -54,6 +54,7 @@ hidden_ot_lambda_reg: 50.0
 hidden_ot_eps: 0.1
 hidden_ot_iters: 100
 hidden_ot_mean_layer: false
+hidden_ot_bos_eos: true       # BOS + text + EOS, as the released dataloader
 
 # Nested-OTMoE (main method); values of configs/train/nested_otmoe.yaml.
 # Probe sentences (Stage 0) are drawn from the SHARED alignment set (its FLORES records, which cover every

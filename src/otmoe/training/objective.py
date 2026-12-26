@@ -16,7 +16,8 @@ logger = get_logger(__name__)
 def accumulate_with_oom_retry(items: Sequence, micro_batch_size: int, params: List[torch.Tensor],
                               fn: Callable[[Sequence], Tuple[torch.Tensor, Dict[str, torch.Tensor]]],
                               metric_names: Sequence[str], min_micro_batch_size: int = 1,
-                              weight_fn: Optional[Callable[[Sequence], float]] = None) -> Dict[str, float]:
+                              weight_fn: Optional[Callable[[Sequence], float]] = None,
+                              on_retry: Optional[Callable[[], None]] = None) -> Dict[str, float]:
     """Gradient accumulation over micro-batches of `items` with OOM recovery.
 
     `fn(chunk)` returns (loss averaged over the chunk, metrics); each chunk's loss is scaled by w(chunk)/w(all) with
@@ -26,7 +27,9 @@ def accumulate_with_oom_retry(items: Sequence, micro_batch_size: int, params: Li
     mixtures of item- and token-means) are by definition micro-batch dependent: the alignment protocol fixes the
     micro-batch, and a reduced one is reported (micro_batch_size in the metrics). On OOM the partial gradient of the step is dropped, the
     micro-batch size is halved and the WHOLE step is redone (so the gradient stays exact); items that still OOM
-    at `min_micro_batch_size` are skipped. No collective inside: every rank recovers on its own.
+    at `min_micro_batch_size` are skipped. `on_retry()` is called before the step is redone (state the loss keeps
+    across micro-batches, e.g. a negative queue, goes back to the start of the step). No collective inside: every
+    rank recovers on its own.
     The result always has exactly `metric_names` + n_skipped + micro_batch_size (ranks all-reduce it by key)."""
     live = list(items)
     cap = max(1, min(micro_batch_size or len(live), len(live)))
@@ -60,6 +63,8 @@ def accumulate_with_oom_retry(items: Sequence, micro_batch_size: int, params: Li
             if not is_oom_error(e):
                 raise
         clear_memory()  # outside the except block, so the failed graph is already freed
+        if on_retry is not None:
+            on_retry()
         if len(failed) <= max(min_micro_batch_size, 1):
             logger.warning(f"align step: OOM on {len(failed)} item(s) at the minimum micro-batch -> skipped")
             ids = {id(x) for x in failed}

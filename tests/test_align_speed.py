@@ -141,12 +141,32 @@ def _released_hidden_ot_loss(obj, items):
         T = sinkhorn(C * valid + (1.0 - valid) * 2.0, eps, it)
         return (C * T * valid).sum(dim=(1, 2)).mean()
 
+    tok = obj.ctx.tokenizer
+
+    def _encode(text, max_length):                     # dataloader/alignment_dataloader.py, verbatim
+        bos = [tok.bos_token_id] if tok.bos_token_id is not None else []
+        eos = [tok.eos_token_id] if tok.eos_token_id is not None else []
+        body = tok.encode(text, add_special_tokens=False)
+        ids = bos + body + eos
+        if len(ids) > max_length:
+            keep = max_length - len(bos) - len(eos)
+            ids = bos + body[:keep] + eos
+        return ids
+
+    def batch(texts):                                  # _collate_fn: right padding with pad_token_id
+        seqs = [_encode(t, obj.args.align_max_length) for t in texts]
+        n = max(map(len, seqs))
+        pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        ids = torch.tensor([s + [pad] * (n - len(s)) for s in seqs])
+        mask = torch.tensor([[1] * len(s) + [0] * (n - len(s)) for s in seqs])
+        return ids, mask
+
     a = obj.args
-    en_ids, en_mask = obj.encode([rec[ENGLISH] for rec, _ in items])
+    en_ids, en_mask = batch([rec[ENGLISH] for rec, _ in items])
     with obj.reference():
         frz = obj.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states
     lora = obj.forward(en_ids, en_mask, hidden_states=True)[0].hidden_states
-    ids, mask = obj.encode([rec[t] for rec, t in items])
+    ids, mask = batch([rec[t] for rec, t in items])
     out, tap = obj.forward(ids, mask, obj.moe_layers, hidden_states=True)
     w = F.softmax(obj.layer_logits, dim=0)
     ot = sum(w[i] * ot_layer(pool(out.hidden_states[l + 1], mask), pool(frz[l + 1].float(), en_mask), mask, en_mask,
@@ -168,6 +188,11 @@ def test_hidden_ot_matches_the_released_code(clean, tmp_path):
                 p.add_(0.01 * torch.randn_like(p))
     idx = [i for i, p in enumerate(obj.params) if p is obj.layer_logits]
     assert len(idx) == 1 and obj.extra_param_groups()[0]["lr_scale"] == 10.0
+    tok = obj.ctx.tokenizer
+    ids, mask = obj.encode(["a b c"])
+    want = [t for t in (tok.bos_token_id,) if t is not None] + tok.encode("a b c", add_special_tokens=False) + \
+        [tok.eos_token_id]
+    assert ids[0, :int(mask[0].sum())].tolist() == want
     mine = _loss_and_grads(obj, lambda: obj.loss(items)[0])
     released = _loss_and_grads(obj, lambda: _released_hidden_ot_loss(obj, items))
     _assert_same(mine, released)
@@ -183,3 +208,23 @@ def test_hidden_at_matches_hidden_states_at_every_block(clean, tmp_path):
             got = obj.hidden_at(ids, mask, layer)
             m = mask.bool()
             assert torch.allclose(got[m], full[layer + 1][m], atol=1e-5), layer
+
+
+def test_afp_queue_restarts_with_the_step_after_an_oom(clean, tmp_path):
+    """An OOM redoes the whole step: the keys of the aborted attempt must not stay in the negative queue."""
+    obj, _ = _objective(clean, "afp", tmp_path)
+    real, calls = obj.loss, {"n": 0}
+
+    def flaky(chunk):
+        calls["n"] += 1
+        if calls["n"] == 2:                                   # second micro-batch of the first attempt
+            raise RuntimeError("CUDA out of memory (simulated)")
+        return real(chunk)
+
+    obj.loss = flaky
+    obj.batches = [torch.arange(6)]
+    obj.args.align_micro_batch_size = 3
+    obj.step(0)
+    assert calls["n"] > 3                                     # the step was redone
+    kid = torch.cat([e[1] for e in obj.queue]).tolist()
+    assert len(kid) == 6 and len(set(kid)) == 6               # each item of the step queued exactly once

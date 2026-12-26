@@ -353,6 +353,8 @@ class NestedOTMoEObjective(AlignObjective):
                 with torch.no_grad():
                     plan = micro_plan(kappa.detach(), mask[item_idx], amask, a.micro_eps, a.micro_iters,
                                       a.micro_eps_scale, a.micro_skip_first, log_prior, a.prior_rho)
+                # plan held fixed: by the envelope theorem <plan, kappa> then has the gradient of the entropic OT
+                # value min_P <P, kappa> - eps H(P) at this step's eps (plan converged, eps from detached kappa)
                 per_anchor = (plan * kappa).sum(dim=(-2, -1))                            # [Na]
                 per_item = per_item.index_add(0, item_idx, w * per_anchor)
             ot = (torch.tensor(trust, device=dev) * per_item).mean()

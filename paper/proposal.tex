@@ -206,7 +206,10 @@ $10^{-3}$ after 50 iterations.
   \qquad \lambda_{\mathrm{LM}}{=}1,\ \lambda_{\mathrm{LB}}{=}0.01\ (\text{all MoE layers}),\ \lambda_{\mathrm{OT}}{=}0.1 .
 \]
 Gradients flow only through the target routing $q_i$. The anchors, the plans $\gamma$, and the macro weights
-are constants. The token cost $\kappa$ is $0$ exactly when the two routings agree under the expert geometry.
+are constants. Holding $\gamma$ fixed is exact, not an approximation: by the envelope theorem, the gradient of
+$\langle\gamma^\star,\kappa\rangle$ with $\gamma^\star$ fixed equals the gradient of the entropic OT value
+$\min_\gamma\langle\gamma,\kappa\rangle-\varepsilon H(\gamma)$ at the step's $\varepsilon$, which is computed
+from the detached cost. The token cost $\kappa$ is $0$ exactly when the two routings agree under the expert geometry.
 The raw expected cost $q^\top C\bar q$ would not work: it is linear in $q$, so its minimum is a one-hot routing,
 not $q=\bar q$. The two subtracted terms depend only on $i$ or only on $j$, so they leave the OT plan unchanged.
 
